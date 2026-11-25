@@ -40,6 +40,12 @@ package app.studiopocket.player.ui
 class PlayerNav(playlistCount: Int) {
     enum class Screen { GROUPS, HOME, PLAYER, SETTINGS, DIAGNOSTICS }
 
+    /**
+     * Everything a key can move: compared before and after a key to tell whether it did anything, so a
+     * key at the end of a list does not click.
+     */
+    data class Position(val screen: Screen, val group: Int, val selected: Int, val browsing: Int?)
+
     /** What navigation needs to know about one square: a stable key and how many playlists it opens onto. */
     data class Group(val key: String, val size: Int)
 
@@ -70,6 +76,8 @@ class PlayerNav(playlistCount: Int) {
     init {
         setGroups(listOf(Group(ALL_KEY, playlistCount)), flat = true)
     }
+
+    val position: Position get() = Position(screen, group, selected, browsing)
 
     /** All is always the last group. */
     val isAllOpen: Boolean get() = group == groups.lastIndex

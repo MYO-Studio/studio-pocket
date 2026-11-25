@@ -34,15 +34,19 @@ import app.studiopocket.player.playback.VolumeLimiter
  * `onXxx(action)` pair, wired into [rows] and [onKey]. The activity renders after every key;
  * [onChanged] is for changes that arrive between keys. [onDiagnostics] opens the diagnostics screen.
  * [wrapText] lays a licence text out into screen lines and [textVisible] is how many fit at once
- * (both from the screen that draws LICENCE_TEXT).
+ * (both from the screen that draws LICENCE_TEXT). [clicks] holds the Click sound setting.
  */
 class SettingsController(
     private val activity: Activity,
+    private val clicks: ClickPlayer,
     private val onChanged: () -> Unit,
     private val onDiagnostics: () -> Unit,
     private val wrapText: (String) -> List<String> = { it.lines() },
     private val textVisible: Int = 12,
 ) {
+    /** What one key did: nothing, something on a page, or Back on MAIN closed settings. */
+    enum class KeyResult { IGNORED, HANDLED, CLOSED }
+
     var page = SettingsPage.MAIN; private set
     val nav = SettingsNav()
     var service: PlaybackService? = null
@@ -70,16 +74,25 @@ class SettingsController(
 
     fun close() = show(SettingsPage.MAIN)
 
-    /** Applies one key (ACTION_DOWN, no repeats). Returns false when Back on MAIN closed settings. */
-    fun onKey(keyName: String): Boolean {
+    /**
+     * Applies one key (ACTION_DOWN, no repeats). IGNORED when nothing changed (the end of a list, the
+     * last screen of a text), so it does not click.
+     */
+    fun onKey(keyName: String): KeyResult {
         // The text page has no rows: the ring and arrows (and Centre) scroll it a screen at a time.
         if (page == SettingsPage.LICENCE_TEXT) {
             val delta = TextLayout.keyDelta(keyName)
-            if (delta != 0) { textTop = TextLayout.scroll(textTop, delta, textLines.size, textVisible); return true }
+            if (delta != 0) {
+                val top = TextLayout.scroll(textTop, delta, textLines.size, textVisible)
+                if (top == textTop) return KeyResult.IGNORED
+                textTop = top
+                return KeyResult.HANDLED
+            }
         }
         when (val action = nav.onKey(keyName, rows())) {
-            SettingsNav.Action.None, SettingsNav.Action.Redraw -> Unit
-            SettingsNav.Action.Back -> if (!up()) { close(); return false }
+            SettingsNav.Action.None -> return KeyResult.IGNORED
+            SettingsNav.Action.Redraw -> Unit
+            SettingsNav.Action.Back -> if (!up()) { close(); return KeyResult.CLOSED }
             else -> when (page) {
                 SettingsPage.MAIN -> onMain(action)
                 SettingsPage.BLUETOOTH -> onBluetooth(action)
@@ -93,7 +106,7 @@ class SettingsController(
                 SettingsPage.LICENCE_TEXT -> Unit
             }
         }
-        return true
+        return KeyResult.HANDLED
     }
 
     fun title(): String = when (page) {
@@ -237,13 +250,13 @@ class SettingsController(
             SettingsRow("volume.limit", "Volume limit", RowValue(VolumeCap.toIndex(store.volumeCap, max), VolumeCap.labels(max))),
             SettingsRow(
                 "sound.click", "Click sound",
-                RowValue(ClickSound.toIndex(readSystem(Settings.System.SOUND_EFFECTS_ENABLED, 0)), ClickSound.LABELS),
+                RowValue(ClickSound.toIndex(clicks.enabled), ClickSound.LABELS),
             ),
         )
     }
 
     /**
-     * The click is written as it is previewed, so the next ring step already sounds (or doesn't).
+     * The click is saved as it is previewed, so the step onto On already clicks and the step onto Off doesn't.
      * The cap is saved and clamped at once; the service's limiter holds it from then on.
      */
     private fun onVolume(action: SettingsNav.Action) {
@@ -252,7 +265,7 @@ class SettingsController(
             action is SettingsNav.Action.Commit && action.rowId == "sound.click" -> action.index
             else -> null
         }
-        if (clickIndex != null) { writeClickSound(ClickSound.fromIndex(clickIndex)); return }
+        if (clickIndex != null) { clicks.enabled = ClickSound.fromIndex(clickIndex); return }
         if (action !is SettingsNav.Action.Commit || action.rowId != "volume.limit") return
         store.volumeCap = VolumeCap.fromIndex(action.index, audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC))
         // Before the service binds, clamp directly; its limiter enforces again when it starts.
@@ -313,13 +326,6 @@ class SettingsController(
         val value = ScreenSteps.BRIGHTNESS[index]
         writeSystem(Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
         writeSystem(Settings.System.SCREEN_BRIGHTNESS, value)
-    }
-
-    /** As the stock Settings app does: the system value, then the click sounds loaded or let go. */
-    private fun writeClickSound(value: Int) {
-        if (readSystem(Settings.System.SOUND_EFFECTS_ENABLED, 0) == value) return
-        writeSystem(Settings.System.SOUND_EFFECTS_ENABLED, value)
-        if (value != 0) audio.loadSoundEffects() else audio.unloadSoundEffects()
     }
 
     private fun readSystem(name: String, default: Int): Int =
