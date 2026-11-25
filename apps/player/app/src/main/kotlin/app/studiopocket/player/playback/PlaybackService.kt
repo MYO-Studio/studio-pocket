@@ -158,13 +158,18 @@ class PlaybackService : Service(), MediaPlayer.OnCompletionListener, MediaPlayer
         startTrack()
     }
 
-    fun togglePause() {
+    /** False when there was nothing to do (nothing loaded, or a track still preparing). */
+    fun togglePause(): Boolean {
         when (status) {
             Status.PLAYING -> pause()
             Status.PAUSED -> resume()
-            Status.STOPPED, Status.IDLE -> playlist?.let { p -> stateStore?.let { play(p, it) } }
-            Status.PREPARING -> Unit
+            Status.STOPPED, Status.IDLE -> {
+                val p = playlist ?: return false
+                play(p, stateStore ?: return false)
+            }
+            Status.PREPARING -> return false
         }
+        return true
     }
 
     fun pause() {
@@ -221,14 +226,16 @@ class PlaybackService : Service(), MediaPlayer.OnCompletionListener, MediaPlayer
         try { player?.setVolume(g, g) } catch (e: IllegalStateException) { /* player released */ }
     }
 
-    fun next() = skip(+1)
-    fun previous() = skip(-1)
+    /** Next and Previous; false when there was nothing to skip to (the first or last track). */
+    fun next(): Boolean = skip(+1)
+    fun previous(): Boolean = skip(-1)
 
-    private fun skip(delta: Int) {
-        val p = playlist ?: return
+    private fun skip(delta: Int): Boolean {
+        val p = playlist ?: return false
         val size = p.manifest.tracks.size
         val shuffleTarget = if (mode != PlayMode.SHUFFLE) null else if (delta > 0) shuffle.next(trackIndex, size) else shuffle.previous()
-        applyChange(p, TrackChange.skip(trackIndex, delta, size, status == Status.PLAYING, sleepDue(), mode, shuffleTarget) ?: return)
+        applyChange(p, TrackChange.skip(trackIndex, delta, size, status == Status.PLAYING, sleepDue(), mode, shuffleTarget) ?: return false)
+        return true
     }
 
     /**
@@ -252,24 +259,26 @@ class PlaybackService : Service(), MediaPlayer.OnCompletionListener, MediaPlayer
      */
     private var seekingToMs = -1L
 
-    /** Moves the playing or paused track to [ms] (clamped to the track), as a scrub on Next/Previous asks. */
-    fun seekTo(ms: Long) {
-        val p = playlist ?: return
-        val mp = player ?: return
-        if (status != Status.PLAYING && status != Status.PAUSED) return
-        val target = try { ms.coerceIn(0L, maxOf(0L, mp.duration.toLong() - 1L)) } catch (e: IllegalStateException) { return }
+    /** Moves the playing or paused track to [ms] (clamped to the track), as a scrub on Next/Previous asks. False when it could not. */
+    fun seekTo(ms: Long): Boolean {
+        val p = playlist ?: return false
+        val mp = player ?: return false
+        if (status != Status.PLAYING && status != Status.PAUSED) return false
+        val target = try { ms.coerceIn(0L, maxOf(0L, mp.duration.toLong() - 1L)) } catch (e: IllegalStateException) { return false }
         seekingToMs = target
         mp.setOnSeekCompleteListener { if (player === it) { seekingToMs = -1L; notifyListeners() } }
-        try { mp.seekTo(target.toInt()) } catch (e: IllegalStateException) { seekingToMs = -1L; return }
+        try { mp.seekTo(target.toInt()) } catch (e: IllegalStateException) { seekingToMs = -1L; return false }
         stateStore?.write(PlaybackState(p.id, trackIndex, target, StateStore.now(), mode = mode))
         notifyListeners()
+        return true
     }
 
     /** Plays track [index] of the loaded playlist from its start (the ring browses, the centre button picks). */
-    fun playTrack(index: Int) {
-        val p = playlist ?: return
+    fun playTrack(index: Int): Boolean {
+        val p = playlist ?: return false
         if (mode == PlayMode.SHUFFLE && index != trackIndex) shuffle.moved(trackIndex)
-        applyChange(p, TrackChange.jump(index, p.manifest.tracks.size, status == Status.PLAYING, sleepDue()) ?: return)
+        applyChange(p, TrackChange.jump(index, p.manifest.tracks.size, status == Status.PLAYING, sleepDue()) ?: return false)
+        return true
     }
 
     private fun applyChange(p: LoadedPlaylist, change: TrackChange) {

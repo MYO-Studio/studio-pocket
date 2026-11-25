@@ -48,6 +48,7 @@ import app.studiopocket.player.library.StateStore
 import app.studiopocket.player.library.Volumes
 import app.studiopocket.player.playback.PlaybackService
 import app.studiopocket.player.settings.AboutText
+import app.studiopocket.player.settings.ClickPlayer
 import app.studiopocket.player.settings.SettingsController
 import app.studiopocket.player.settings.SettingsPage
 import app.studiopocket.player.settings.SettingsStore
@@ -58,6 +59,7 @@ import app.studiopocket.player.ui.BackDouble
 import app.studiopocket.player.ui.ClockText
 import app.studiopocket.player.ui.BackHold
 import app.studiopocket.player.ui.GroupsScreen
+import app.studiopocket.player.ui.KeyClick
 import app.studiopocket.player.ui.LibraryScreen
 import app.studiopocket.player.ui.LongPress
 import app.studiopocket.player.ui.ModeMenu
@@ -81,7 +83,8 @@ import java.util.Calendar
  * holding Back for 3 s on the root screen opens settings ([BackHold], [SettingsController]).
  * Reloads the library and groups whenever storage comes back from USB or the memory card comes or
  * goes (the library is internal's playlists, then a paired card's: [MergedLibrary]), and records
- * each playlist it starts in recent.json.
+ * each playlist it starts in recent.json. Plays the key click itself, only for keys that did
+ * something ([KeyClick]).
  */
 class MainActivity : Activity(), PlaybackService.Listener {
     private val handler = Handler()
@@ -105,7 +108,8 @@ class MainActivity : Activity(), PlaybackService.Listener {
     private val textScreen = TextScreen()
     private val backHold = BackHold()
     private val settingsStore = SettingsStore(this)
-    private val settings = SettingsController(this, { render() }, { nav.showDiagnostics(); render() }, textScreen::wrap, TextScreen.VISIBLE)
+    private val clicks = ClickPlayer(this, settingsStore)
+    private val settings = SettingsController(this, clicks, { render() }, { nav.showDiagnostics(); render() }, textScreen::wrap, TextScreen.VISIBLE)
     /** Whether the current Back press started on the root screen; a hold that began elsewhere never opens settings. */
     private var backFromHome = false
     /** After the hold fires, the rest of that Back press (repeats and the UP) is ignored. */
@@ -262,6 +266,8 @@ class MainActivity : Activity(), PlaybackService.Listener {
 
     override fun onResume() {
         super.onResume()
+        // Each time we come to the front, so the window policy never clicks while we are there.
+        clicks.takeOver()
         EventLog.shared.addListener(logListener)
         registerReceiver(storageReceiver, IntentFilter().apply {
             addAction(Intent.ACTION_MEDIA_MOUNTED); addAction(Intent.ACTION_MEDIA_UNMOUNTED); addAction(Intent.ACTION_MEDIA_SHARED)
@@ -403,6 +409,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
             nav.openSettings()
             settings.open()
             restartAutoClose()
+            click(name, acted = true)
             render()
             return true
         }
@@ -434,6 +441,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
         if (!nav.showPlayer(group, index)) return false
         EventLog.shared.add("back twice: now playing")
         handler.removeCallbacks(browseTimeout)
+        click("KEYCODE_BACK", acted = true)
         render()
         return true
     }
@@ -442,22 +450,25 @@ class MainActivity : Activity(), PlaybackService.Listener {
     private fun onCentreKey(event: KeyEvent, name: String) {
         when (event.action) {
             KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) centreHold.press(event.downTime)
-                else if (centreHold.hold(event.eventTime)) openModeMenu()
+                else if (centreHold.hold(event.eventTime)) openModeMenu(name)
             KeyEvent.ACTION_UP -> if (centreHold.release(event.isCanceled)) onNavKey(name)
         }
     }
 
-    private fun openModeMenu() {
+    private fun openModeMenu(name: String) {
         val s = service ?: return
         if (s.playlist == null || nav.screen != PlayerNav.Screen.PLAYER) return
         if (nav.endBrowse()) handler.removeCallbacks(browseTimeout)
         view.modeMenu.open(s.mode)
         restartModeMenuIdle()
+        click(name, acted = true)
         render()
     }
 
     private fun onModeMenuKey(name: String) {
-        when (val r = view.modeMenu.onKey(name)) {
+        val r = view.modeMenu.onKey(name)
+        click(name, acted = r != ModeMenu.Result.Ignored)
+        when (r) {
             is ModeMenu.Result.Chose -> {
                 service?.setMode(r.mode)
                 EventLog.shared.add("play mode ${r.mode.id}")
@@ -490,7 +501,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
             }
             KeyEvent.ACTION_UP -> when (val r = seekHold.release(event.isCanceled)) {
                 is SeekHold.Release.Skip -> onNavKey(name)
-                is SeekHold.Release.Seek -> { service?.seekTo(r.positionMs); render() }
+                is SeekHold.Release.Seek -> { click(name, acted = service?.seekTo(r.positionMs) == true); render() }
                 SeekHold.Release.None -> render()
             }
         }
@@ -499,12 +510,19 @@ class MainActivity : Activity(), PlaybackService.Listener {
     /** A key press (down, not a repeat) for the navigation model and what it asks for. */
     private fun onNavKey(name: String) {
         val screen = nav.screen
+        val before = nav.position
         val s = service
         val action = nav.onKey(name, hasPlayback = currentPlaylist != null, playingTrack = s?.trackIndex ?: 0, trackCount = s?.playlist?.manifest?.tracks?.size ?: 0)
         handler.removeCallbacks(browseTimeout)
         if (nav.browsing != null) handler.postDelayed(browseTimeout, BROWSE_IDLE_MS)
+        // Whether the key did something besides moving [nav]: a settings change, or playback acting on it.
+        var acted = false
         if (screen == PlayerNav.Screen.SETTINGS && action == PlayerNav.Action.None) {
-            if (!settings.onKey(name)) { leaveSettings(); nav.closeSettings() }
+            when (settings.onKey(name)) {
+                SettingsController.KeyResult.IGNORED -> Unit
+                SettingsController.KeyResult.HANDLED -> acted = true
+                SettingsController.KeyResult.CLOSED -> { acted = true; leaveSettings(); nav.closeSettings() }
+            }
         }
         when (action) {
             is PlayerNav.Action.PlaySelected -> openGroup.playlists.getOrNull(action.index)?.let { p ->
@@ -517,13 +535,19 @@ class MainActivity : Activity(), PlaybackService.Listener {
                 nav.focusPlaylist(openGroup.playlists.indexOfFirst { it.id == playing })
             }
             PlayerNav.Action.BackToGroups -> refreshGroups(readRecent = true)
-            PlayerNav.Action.TogglePause -> service?.togglePause()
-            PlayerNav.Action.NextTrack -> service?.next()
-            PlayerNav.Action.PreviousTrack -> service?.previous()
-            is PlayerNav.Action.PlayTrack -> service?.playTrack(action.index)
+            PlayerNav.Action.TogglePause -> acted = service?.togglePause() == true
+            PlayerNav.Action.NextTrack -> acted = service?.next() == true
+            PlayerNav.Action.PreviousTrack -> acted = service?.previous() == true
+            is PlayerNav.Action.PlayTrack -> acted = service?.playTrack(action.index) == true
             PlayerNav.Action.Redraw, PlayerNav.Action.None -> Unit
         }
+        if (KeyClick.clicks(name, before, nav.position, acted)) clicks.play()
         render()
+    }
+
+    /** The click for a key that did something ([KeyClick]), when Click sound is on. */
+    private fun click(name: String, acted: Boolean) {
+        if (KeyClick.clicks(name, acted)) clicks.play()
     }
 
     /** One Volume key press: a step on the music stream with no system UI or sound, then our readout. */
