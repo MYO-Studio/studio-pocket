@@ -116,7 +116,10 @@ export function validateLibraryIndexEntry(value: unknown, path = 'entry'): Libra
     if (dir !== `playlists/${entryId}`) throw new FormatError(`dir must be playlists/${entryId}`, `${path}.dir`);
     const manifestSha256 = str(o, 'manifestSha256', path, 64);
     if (!SHA256_PATTERN.test(manifestSha256)) throw new FormatError('expected hex SHA-256', `${path}.manifestSha256`);
-    return { id: entryId, title: str(o, 'title', path), dir, trackCount: int(o, 'trackCount', path, 1), totalBytes: int(o, 'totalBytes', path, 1), manifestSha256 };
+    const entry: LibraryIndexEntry = { id: entryId, title: str(o, 'title', path), dir, trackCount: int(o, 'trackCount', path, 1), totalBytes: int(o, 'totalBytes', path, 1), manifestSha256 };
+    // Optional, and only a real date counts: anything else reads as "not known", never as an error.
+    if (typeof o.addedAt === 'string' && o.addedAt.length <= 40 && !Number.isNaN(Date.parse(o.addedAt))) entry.addedAt = o.addedAt;
+    return entry;
 }
 
 export function validateLibraryIndex(value: unknown, path = 'library'): LibraryIndex {
@@ -186,6 +189,8 @@ export function validateGroup(value: unknown, path = 'group'): PlaylistGroup {
         if (missing !== undefined) throw new FormatError(`${missing} is not in this group's playlists`, `${path}.covers`);
         group.covers = covers;
     }
+    // Optional, and only a real date counts: anything else reads as "not known", never as an error.
+    if (typeof o.createdAt === 'string' && o.createdAt.length <= 40 && !Number.isNaN(Date.parse(o.createdAt))) group.createdAt = o.createdAt;
     return group;
 }
 
@@ -205,7 +210,10 @@ export function validateGroups(value: unknown, path = 'groups'): GroupsFile {
             owner.set(p, g.id);
         }
     });
-    return { format: GROUPS_FORMAT, formatVersion: FORMAT_VERSION, updatedAt: str(o, 'updatedAt', path, 40), generator: str(o, 'generator', path, 100), groups };
+    const file: GroupsFile = { format: GROUPS_FORMAT, formatVersion: FORMAT_VERSION, updatedAt: str(o, 'updatedAt', path, 40), generator: str(o, 'generator', path, 100), groups };
+    // Optional: the chosen order of the All list (unique ids; a playlist may be in a group and here).
+    if (o.allOrder !== undefined) file.allOrder = idList(o, 'allOrder', path);
+    return file;
 }
 
 /** recent.json: up to MAX_RECENT unique playlist ids, most recent first. */

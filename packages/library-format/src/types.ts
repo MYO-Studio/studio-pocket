@@ -46,6 +46,12 @@ export interface LibraryIndexEntry {
     totalBytes: number;
     /** SHA-256 of the playlist's manifest.json bytes; changes whenever content changes. */
     manifestSha256: string;
+    /**
+     * When the playlist was first put on this player (ISO 8601). Kept when it is sent again or
+     * moves between the player's storage and its memory card. Absent for a playlist put on before
+     * this was recorded (0.13.0), and ignored by readers that predate it.
+     */
+    addedAt?: string;
 }
 
 export interface PlaylistManifest {
@@ -155,6 +161,11 @@ export interface PlaylistGroup {
     image?: string | null;
     /** Up to MAX_GROUP_COVERS playlist ids from `playlists`, unique, first = top card. */
     covers?: string[];
+    /**
+     * When the group was made (ISO 8601), for the desktop to sort by; the player ignores it. Absent
+     * for a group made before this was recorded (0.13.0).
+     */
+    createdAt?: string;
 }
 
 export interface GroupsFile {
@@ -164,6 +175,12 @@ export interface GroupsFile {
     generator: string;
     /** Order here is order on the player, between Recent and All. */
     groups: PlaylistGroup[];
+    /**
+     * The order of the player's All list, when one has been chosen. Playlists named here come first,
+     * in this order; any not named follow in library order (the player's storage, then its card).
+     * Ids not on the player are skipped. Absent: library order, as before 0.13.0.
+     */
+    allOrder?: string[];
 }
 
 export interface RecentFile {

@@ -50,6 +50,13 @@ export interface ApplyOptions {
     stateRoot?: string;
     /** Removed playlists whose state file stays: they are moving to the other volume, not leaving the player. */
     keepState?: ReadonlySet<string>;
+    /**
+     * When each playlist was first put on the player, for ones this volume's own index does not
+     * say: a playlist arriving from the player's other volume keeps the date it had there.
+     */
+    addedAt?: ReadonlyMap<string, string>;
+    /** The time a playlist new to the player is stamped with (default: now). */
+    now?: () => Date;
 }
 
 export interface ProgressEvent {
@@ -136,16 +143,22 @@ export async function applySync(fs: SyncFs, plan: SyncPlan, options: ApplyOption
         written.push(action.id);
     }
 
-    // Build the index only from what is actually complete on disk now.
+    // Build the index only from what is actually complete on disk now. A playlist keeps the date it was
+    // first put on the player (this volume's index, else the caller's: it came from the other volume);
+    // one that is new to the player gets now; one that was here before dates were kept stays without.
+    const before = new Map((plan.deviceState.index?.playlists ?? []).map((e) => [e.id, e]));
+    const stamp = (options.now?.() ?? new Date()).toISOString();
     const entries: LibraryIndexEntry[] = [];
     const skipped: ApplyResult['skipped'] = [];
     for (const action of plan.playlists.filter((p) => p.kind !== 'remove')) {
         const dir = fs.join(root, PLAYLISTS_DIR, action.id);
         const check = await checkPlaylistDir(fs, dir, { id: action.id });
         if (!check.ok || !check.manifest) { skipped.push({ id: action.id, problems: check.problems }); continue; }
+        const addedAt = before.get(action.id)?.addedAt ?? options.addedAt?.get(action.id) ?? (action.kind === 'add' && !before.has(action.id) ? stamp : undefined);
         entries.push({
             id: action.id, title: check.manifest.title, dir: `${PLAYLISTS_DIR}/${action.id}`,
             trackCount: check.manifest.tracks.length, totalBytes: check.manifest.tracks.reduce((n, t) => n + t.sizeBytes, 0), manifestSha256: await fs.sha256File(fs.join(dir, PLAYLIST_MANIFEST_FILE)),
+            ...(addedAt ? { addedAt } : {}),
         });
     }
     const index: LibraryIndex = { format: LIBRARY_FORMAT, formatVersion: FORMAT_VERSION, generatedAt: new Date().toISOString(), generator: options.generator, playlists: entries };
