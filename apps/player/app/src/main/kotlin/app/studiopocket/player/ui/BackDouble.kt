@@ -6,10 +6,10 @@
 package app.studiopocket.player.ui
 
 /**
- * Back pressed twice quickly on the groups screen or a cover flow jumps to Now Playing. The first
+ * Back pressed twice quickly on the groups screen, a cover flow or a track list jumps to Now Playing. The first
  * press still does its usual job at once (up a level, or nothing on the root screen), so a single
  * Back never waits; only a second press within [WINDOW_MS] jumps. Both presses must start on the
- * groups screen or a cover flow: from Now Playing, Back then Back again would otherwise land back on
+ * groups screen, a cover flow or a track list: from Now Playing, Back then Back again would otherwise land back on
  * Now Playing, and settings keeps Back for its own pages. Fed each Back key down (not repeats);
  * pure, so it is unit-tested on the JVM.
  */
@@ -24,7 +24,8 @@ class BackDouble {
         return double
     }
 
-    private fun eligible(screen: PlayerNav.Screen) = screen == PlayerNav.Screen.GROUPS || screen == PlayerNav.Screen.HOME
+    private fun eligible(screen: PlayerNav.Screen) =
+        screen == PlayerNav.Screen.GROUPS || screen == PlayerNav.Screen.HOME || screen == PlayerNav.Screen.TRACKS
 
     companion object {
         /** The most time between the two presses' downs. */

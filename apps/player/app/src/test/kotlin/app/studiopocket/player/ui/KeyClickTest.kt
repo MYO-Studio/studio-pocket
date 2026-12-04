@@ -86,7 +86,7 @@ class KeyClickTest {
 
     @Test fun thePlayerRingStopsClickingAtTheFirstAndLastTrack() {
         val nav = PlayerNav(2)
-        nav.press(CENTRE)
+        nav.press(CENTRE); nav.press(CENTRE)
         assertEquals(PlayerNav.Screen.PLAYER, nav.screen)
         assertFalse(nav.press(RING_LEFT, playing = 0, tracks = 3))
         assertTrue(nav.press(RING_RIGHT, playing = 0, tracks = 3))
@@ -96,7 +96,7 @@ class KeyClickTest {
 
     @Test fun thePlayerArrowsClickOnlyWhenPlaybackSkipped() {
         val nav = PlayerNav(2)
-        nav.press(CENTRE)
+        nav.press(CENTRE); nav.press(CENTRE)
         // The nav does not move for a skip: the click follows the service's answer.
         assertFalse(nav.press(ARROW_FWD, acted = false, playing = 2, tracks = 3))
         assertTrue(nav.press(ARROW_FWD, acted = true, playing = 1, tracks = 3))
@@ -105,11 +105,41 @@ class KeyClickTest {
 
     @Test fun backOnThePlayerEndsABrowseThenLeaves() {
         val nav = PlayerNav(2)
-        nav.press(CENTRE)
+        nav.press(CENTRE); nav.press(CENTRE)
         nav.press(RING_RIGHT, playing = 0, tracks = 3)
         assertTrue(nav.press(BACK, playing = 0, tracks = 3))
         assertEquals(PlayerNav.Screen.PLAYER, nav.screen)
         assertTrue(nav.press(BACK, playing = 0, tracks = 3))
+        assertEquals(PlayerNav.Screen.TRACKS, nav.screen)
+    }
+
+    /** A press on the track list of a playlist with [listed] tracks, as the activity does it. */
+    private fun PlayerNav.pressRow(key: String, listed: Int = 2): Boolean {
+        val before = position
+        onKey(key, openTrackCount = listed)
+        return KeyClick.clicks(key, before, position, acted = false)
+    }
+
+    @Test fun theTrackListRingStopsClickingAtTheFirstAndLastRow() {
+        val nav = PlayerNav(2)
+        assertTrue(nav.press(CENTRE))               // the cover opens its track list
+        assertEquals(PlayerNav.Screen.TRACKS, nav.screen)
+        assertFalse(nav.pressRow(RING_LEFT))        // already on the first row
+        assertTrue(nav.pressRow(RING_RIGHT))
+        assertTrue(nav.pressRow(RING_RIGHT))
+        assertFalse(nav.pressRow(RING_RIGHT))       // two tracks: the last row
+        assertFalse(nav.pressRow(ARROW_FWD))        // the arrows do nothing here
+        assertFalse(nav.pressRow(ARROW_BACK))
+    }
+
+    @Test fun startingARowAndLeavingTheTrackListClick() {
+        val nav = PlayerNav(2)
+        nav.press(CENTRE)
+        nav.pressRow(RING_RIGHT)
+        assertTrue(nav.pressRow(CENTRE))            // starts the track: on to the player
+        assertEquals(PlayerNav.Screen.PLAYER, nav.screen)
+        assertTrue(nav.press(BACK))
+        assertTrue(nav.pressRow(BACK))              // track list back to the covers
         assertEquals(PlayerNav.Screen.HOME, nav.screen)
     }
 

@@ -41,8 +41,10 @@ import app.studiopocket.player.library.MergedLibrary
 import app.studiopocket.player.library.Pairing
 import app.studiopocket.player.library.PlaylistGroup
 import app.studiopocket.player.library.PlayMode
+import app.studiopocket.player.library.PlaybackState
 import app.studiopocket.player.library.CoverProgress
 import app.studiopocket.player.library.PlaylistProgress
+import app.studiopocket.player.library.PlaylistResume
 import app.studiopocket.player.library.RecentStore
 import app.studiopocket.player.library.StateStore
 import app.studiopocket.player.library.Volumes
@@ -55,6 +57,7 @@ import app.studiopocket.player.settings.SettingsStore
 import app.studiopocket.player.settings.VolumeCap
 import app.studiopocket.player.ui.Artwork
 import app.studiopocket.player.ui.CoverThumbs
+import app.studiopocket.player.ui.Durations
 import app.studiopocket.player.ui.BackDouble
 import app.studiopocket.player.ui.ClockText
 import app.studiopocket.player.ui.BackHold
@@ -71,6 +74,7 @@ import app.studiopocket.player.ui.RingLag
 import app.studiopocket.player.ui.SeekHold
 import app.studiopocket.player.ui.SettingsScreen
 import app.studiopocket.player.ui.TextScreen
+import app.studiopocket.player.ui.TracksScreen
 import app.studiopocket.player.ui.Ui
 import app.studiopocket.player.ui.VolumeOverlay
 import java.io.File
@@ -104,6 +108,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
     private val libraryScreen = LibraryScreen()
     private val groupsScreen = GroupsScreen()
     private val nowPlaying = NowPlayingScreen()
+    private val tracksScreen = TracksScreen()
     private val settingsScreen = SettingsScreen()
     private val textScreen = TextScreen()
     private val backHold = BackHold()
@@ -123,6 +128,8 @@ class MainActivity : Activity(), PlaybackService.Listener {
     private val progressCache = HashMap<String, CoverProgress?>()
     /** The screen the last render drew, so arriving at the cover flow re-reads the saved positions. */
     private var lastRendered: PlayerNav.Screen? = null
+    /** The saved state of the playlist a track list is showing, read once per visit (not on every ring step or tick). */
+    private var listedState: Pair<String, PlaybackState?>? = null
     private val logListener: () -> Unit = { handler.post { if (nav.screen == PlayerNav.Screen.DIAGNOSTICS) renderDiagnostics() } }
 
     /** The player's own storage. State, recent and groups always live here, whatever the card does. */
@@ -197,6 +204,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
         if (action != Intent.ACTION_MEDIA_MOUNTED) {
             goneCards += volume
             if (service?.stopIfOn(volume, save = action == Intent.ACTION_MEDIA_EJECT) == true && nav.screen == PlayerNav.Screen.PLAYER) nav.showRoot()
+            // A track list of a playlist on the card closes in the reload below, when the playlist has gone.
         }
         reloadLibrary()
     }
@@ -321,12 +329,19 @@ class MainActivity : Activity(), PlaybackService.Listener {
         Artwork.clear()
         PixelIcon.clear()
         progressCache.clear()
+        listedState = null
         CoverThumbs.clear()
         settings.playlistCount = library.playlists.size
         settings.card = card
         settings.cardPaired = pairing?.paired == true
         groupDefs = if (storageAvailable) Groups.load(root) else emptyList()
+        val listed = if (nav.screen == PlayerNav.Screen.TRACKS) groups.groups.getOrNull(nav.group)?.playlists?.getOrNull(nav.selected)?.id else null
         refreshGroups(readRecent = nav.flat || nav.screen == PlayerNav.Screen.GROUPS)
+        // A track list stays open only on the playlist it was showing; if that has gone or moved, back to the covers.
+        if (nav.screen == PlayerNav.Screen.TRACKS) {
+            val now = openPlaylist
+            if (now == null || now.id != listed) nav.closeTracks() else nav.clampRow(now.manifest.tracks.size)
+        }
         Log.i(TAG, "library: ${library.playlists.size} playlists, ${library.hidden.size} hidden, problem=${library.problem}; groups: ${groups.groups.size} shown of ${groupDefs.size} defined, flat=${groups.flat}")
         library.hidden.forEach { (id, why) -> Log.w(TAG, "hidden $id: $why") }
         service?.playlist?.let { playing ->
@@ -352,6 +367,12 @@ class MainActivity : Activity(), PlaybackService.Listener {
     }
 
     private val openGroup: PlaylistGroup get() = groups.groups[nav.group]
+    /** The playlist the cover flow is on, which is the one a track list shows. */
+    private val openPlaylist: LoadedPlaylist? get() = groups.groups.getOrNull(nav.group)?.playlists?.getOrNull(nav.selected)
+
+    /** The playlist a track list shows is the one playing right now (not paused): its first row is Pause. */
+    private val openIsPlaying: Boolean
+        get() = service?.let { s -> s.status == PlaybackService.Status.PLAYING && s.playlist?.id != null && s.playlist?.id == openPlaylist?.id } == true
 
     /** The playlist the service has (playing or paused), if any. */
     private val currentPlaylist: LoadedPlaylist?
@@ -512,7 +533,16 @@ class MainActivity : Activity(), PlaybackService.Listener {
         val screen = nav.screen
         val before = nav.position
         val s = service
-        val action = nav.onKey(name, hasPlayback = currentPlaylist != null, playingTrack = s?.trackIndex ?: 0, trackCount = s?.playlist?.manifest?.tracks?.size ?: 0)
+        val action = nav.onKey(
+            name, hasPlayback = currentPlaylist != null, playingTrack = s?.trackIndex ?: 0, trackCount = s?.playlist?.manifest?.tracks?.size ?: 0,
+            openTrackCount = openPlaylist?.manifest?.tracks?.size ?: 0,
+            openPlaying = openIsPlaying,
+        )
+        // Back from Now Playing lands on the track list with the playing track highlighted, when it is that playlist's list.
+        if (screen == PlayerNav.Screen.PLAYER && nav.screen == PlayerNav.Screen.TRACKS) {
+            val open = openPlaylist
+            if (open != null && open.id == currentPlaylist?.id) nav.showTracks((s?.trackIndex ?: -1) + 1, open.manifest.tracks.size)
+        }
         handler.removeCallbacks(browseTimeout)
         if (nav.browsing != null) handler.postDelayed(browseTimeout, BROWSE_IDLE_MS)
         // Whether the key did something besides moving [nav]: a settings change, or playback acting on it.
@@ -539,6 +569,9 @@ class MainActivity : Activity(), PlaybackService.Listener {
             PlayerNav.Action.NextTrack -> acted = service?.next() == true
             PlayerNav.Action.PreviousTrack -> acted = service?.previous() == true
             is PlayerNav.Action.PlayTrack -> acted = service?.playTrack(action.index) == true
+            is PlayerNav.Action.PlayFrom -> openGroup.playlists.getOrNull(action.index)?.let { p ->
+                service?.let { if (it.playFrom(p, stateStore, action.track)) recentStore.recordPlayed(p.id) }
+            }
             PlayerNav.Action.Redraw, PlayerNav.Action.None -> Unit
         }
         if (KeyClick.clicks(name, before, nav.position, acted)) clicks.play()
@@ -597,6 +630,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
         when (nav.screen) {
             PlayerNav.Screen.GROUPS -> renderGroups()
             PlayerNav.Screen.HOME -> renderHome()
+            PlayerNav.Screen.TRACKS -> renderTracks()
             PlayerNav.Screen.PLAYER -> renderPlayer()
             PlayerNav.Screen.SETTINGS -> renderSettings()
             PlayerNav.Screen.DIAGNOSTICS -> renderDiagnostics()
@@ -663,6 +697,52 @@ class MainActivity : Activity(), PlaybackService.Listener {
         return result
     }
 
+    /**
+     * The open playlist's track list. Its first row and the highlighted track come from the service
+     * when it is the loaded playlist, else from its saved state (read on each render: one small file,
+     * and only while this screen is up). The bar along the bottom is whatever is loaded.
+     */
+    private fun renderTracks() {
+        val p = openPlaylist
+        if (p == null) { nav.closeTracks(); renderHome(); return }
+        val s = service
+        val loaded = currentPlaylist
+        val tracks = p.manifest.tracks
+        val resume = if (loaded?.id == p.id && s != null) PlaylistResume.of(s.trackIndex, s.positionMs, finished = false, trackCount = tracks.size)
+            else {
+                if (lastRendered != PlayerNav.Screen.TRACKS || listedState?.first != p.id) listedState = p.id to (if (storageAvailable) stateStore.read(p.id) else null)
+                PlaylistResume.of(listedState?.second, tracks.size)
+            }
+        val mini = if (loaded != null && s != null) {
+            val playing = s.status == PlaybackService.Status.PLAYING
+            val word = if (playing) "Now Playing" else "Paused"
+            TracksScreen.Mini(
+                icon = loaded.trackIconFile(s.trackIndex),
+                title = "${s.trackIndex + 1}. ${s.currentTrackTitle}",
+                line = if (loaded.id == p.id) word else "$word • ${loaded.title}",
+                playing = playing,
+                positionMs = s.positionMs,
+                durationMs = s.durationMs,
+            )
+        } else null
+        tracksScreen.update(TracksScreen.State(
+            playlist = p,
+            subtitle = Durations.summary(tracks),
+            firstLabel = if (openIsPlaying) "Pause" else if (resume is PlaylistResume.Resume) "Resume Listening" else "Play",
+            firstPauses = openIsPlaying,
+            firstDetail = (resume as? PlaylistResume.Resume)?.let { "Track ${it.trackIndex + 1}" },
+            selected = nav.row,
+            playingTrack = if (loaded?.id == p.id) s?.trackIndex else null,
+            mini = mini,
+            batteryPercent = batteryPercent,
+            charging = charging,
+            clock = clockText(),
+        ))
+        view.screen = tracksScreen
+        handler.removeCallbacks(progressTick)
+        if (s?.status == PlaybackService.Status.PLAYING) handler.postDelayed(progressTick, 1000)
+    }
+
     private fun renderPlayer() {
         val s = service
         val status = when (s?.status) {
@@ -705,7 +785,9 @@ class MainActivity : Activity(), PlaybackService.Listener {
         view.screen = settingsScreen
     }
 
-    private val progressTick = Runnable { if (nav.screen == PlayerNav.Screen.PLAYER) renderPlayer() }
+    private val progressTick = Runnable {
+        if (nav.screen == PlayerNav.Screen.PLAYER) renderPlayer() else if (nav.screen == PlayerNav.Screen.TRACKS) renderTracks()
+    }
     /** A ring browse left alone: back to the playing track. */
     private val browseTimeout = Runnable { if (nav.endBrowse()) render() }
 
