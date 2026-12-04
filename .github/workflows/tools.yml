@@ -1,0 +1,157 @@
+# Builds and checks the tool bundles on every OS they ship for: e2fsprogs, mtkclient and the
+# transcoder, each with its release gate. Runs only when a push to main or develop, or a pull
+# request, changes one of the files listed under paths below: the tools' source, their build and
+# check scripts, their pins and the vendored licence texts. It can also be started by hand from the
+# Actions tab (workflow_dispatch), on any branch.
+#
+# These jobs are not required checks on main: a required check that is skipped would block a merge.
+# release.yml builds every bundle again on the tag, so a release never uses anything built here.
+# No secrets: nothing here signs or publishes anything.
+#
+# A new build script, check script or pin file for a tool must be added to both paths lists.
+#
+# Every action is pinned to a full commit SHA; the tag it was resolved from is in the comment.
+name: tools
+on:
+  push:
+    branches: [main, develop]
+    paths:
+      - .github/workflows/tools.yml
+      - tools/**
+      - scripts/build-e2fsprogs.sh
+      - scripts/build-e2fsprogs-windows.sh
+      - scripts/check-e2fsprogs-bundle.mjs
+      - scripts/build-transcode.sh
+      - scripts/transcode-notices.mjs
+      - scripts/build-mtkclient.sh
+      - scripts/setup-mtkclient-venv.sh
+      - scripts/check-mtkclient-bundle.mjs
+      - scripts/patch-mtkclient.py
+      - scripts/mtkclient-notices.py
+      - scripts/mtkclient-pin.json
+      - scripts/mtkclient-requirements.in
+      - scripts/mtkclient-requirements.txt
+      - scripts/build-libusb-macos.sh
+      - scripts/libusb-pin.json
+      - scripts/licences/**
+  pull_request:
+    paths:
+      - .github/workflows/tools.yml
+      - tools/**
+      - scripts/build-e2fsprogs.sh
+      - scripts/build-e2fsprogs-windows.sh
+      - scripts/check-e2fsprogs-bundle.mjs
+      - scripts/build-transcode.sh
+      - scripts/transcode-notices.mjs
+      - scripts/build-mtkclient.sh
+      - scripts/setup-mtkclient-venv.sh
+      - scripts/check-mtkclient-bundle.mjs
+      - scripts/patch-mtkclient.py
+      - scripts/mtkclient-notices.py
+      - scripts/mtkclient-pin.json
+      - scripts/mtkclient-requirements.in
+      - scripts/mtkclient-requirements.txt
+      - scripts/build-libusb-macos.sh
+      - scripts/libusb-pin.json
+      - scripts/licences/**
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  # debugfs/e2fsck/dumpe2fs: built from the pinned upstream tarball on macOS and Linux (hash
+  # checked, OS-only libraries, smoke test); on Windows collected from Cygwin's package with its DLLs.
+  e2fsprogs:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, bundle: linux }
+          - { os: macos-latest, bundle: macos }
+          - { os: windows-latest, bundle: windows }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults: { run: { shell: bash } }
+    env:
+      E2FS_BUNDLE_DIR: build/e2fsprogs/${{ matrix.bundle }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: 22 }
+      - if: runner.os == 'Windows'
+        uses: cygwin/cygwin-install-action@006ad0b0946ca6d0a3ea2d4437677fa767392401 # v4
+        with: { packages: e2fsprogs, add-to-path: false }
+      - if: runner.os != 'Windows'
+        run: OUT_DIR="$E2FS_BUNDLE_DIR" scripts/build-e2fsprogs.sh
+      - if: runner.os == 'Windows'
+        run: OUT_DIR="$E2FS_BUNDLE_DIR" scripts/build-e2fsprogs-windows.sh
+      - run: node scripts/check-e2fsprogs-bundle.mjs   # the release gate
+      - run: cat "$E2FS_BUNDLE_DIR/BUNDLE-INFO.json"
+
+  # studio-pocket-transcode (tools/transcode, Rust): the crate's tests, then the bundle as a release
+  # builds it. build-transcode.sh runs the tests again in the release profile, builds with the
+  # locked crates (LAME and libopus compiled from the source in theirs), checks that only the OS's
+  # libraries are linked, smoke-tests the binary and collects the licence texts. Rust and CMake
+  # are the runner's own.
+  transcode:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, bundle: linux }
+          - { os: macos-latest, bundle: macos }
+          - { os: windows-latest, bundle: windows }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults: { run: { shell: bash } }
+    env:
+      TRANSCODE_BUNDLE_DIR: build/transcode/${{ matrix.bundle }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: 22 }
+      - run: rustc --version && cargo --version && cmake --version
+      # The macOS binary is universal; the runner's Rust has only its own architecture's target.
+      - if: runner.os == 'macOS'
+        run: rustup target add x86_64-apple-darwin
+      - name: Tests (debug profile, so with overflow checks)
+        working-directory: tools/transcode
+        run: cargo test --locked
+      - name: transcode bundle (tests in the release profile, build, checks, smoke test)
+        run: OUT_DIR="$TRANSCODE_BUNDLE_DIR" scripts/build-transcode.sh
+      - run: cat "$TRANSCODE_BUNDLE_DIR/BUNDLE-INFO.json"
+
+  # mtkclient: hash-locked dependencies, mtkclient from the checksummed commit archive, the MYO
+  # Pocket patches and the licence texts. build-mtkclient.sh runs scripts/setup-mtkclient-venv.sh
+  # itself (a fresh venv from the lock) before bundling, so the venv is not set up separately here.
+  mtkclient:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel, windows-latest]   # macos-15-intel: the Intel Mac bundle
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults: { run: { shell: bash } }
+    env:
+      MTK_BUNDLE_DIR: build/mtkclient
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: 22 }
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with: { python-version: '3.12' }
+      # The pinned libusb, built for macOS 11 and later (Homebrew's needs the runner's macOS).
+      - if: runner.os == 'macOS'
+        name: libusb (scripts/libusb-pin.json, macOS 11+)
+        run: OUT_DIR=build/libusb scripts/build-libusb-macos.sh
+      - name: mtkclient bundle (sets up the locked venv first)
+        env:
+          # python3 can resolve to the Microsoft Store stub on Windows; elsewhere the script picks python3.
+          PYTHON: ${{ runner.os == 'Windows' && 'python' || '' }}
+          LIBUSB_DIR: ${{ runner.os == 'macOS' && 'build/libusb' || '' }}
+        run: OUT_DIR="$MTK_BUNDLE_DIR" scripts/build-mtkclient.sh
+      - name: mtkclient release gate (runs the bundled mtk as the capability probe)
+        run: node scripts/check-mtkclient-bundle.mjs
+      - run: cat "$MTK_BUNDLE_DIR/BUNDLE-INFO.json"

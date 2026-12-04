@@ -153,7 +153,8 @@ On an Apple M2, one process converts stereo audio at about 120 times real time.
 
 An Android 4.4 (API 19) app in `/system/priv-app` that is the Y2's home screen. It has no network
 permission. It reads the library when storage is mounted, hides incomplete playlists, shows groups
-and playlists as a cover flow driven by the ring and buttons, plays MP3 and AAC with Android's
+and playlists as a cover flow driven by the ring and buttons, lists a playlist's tracks (Centre on
+its cover) so it can be carried on or started at any track, plays MP3 and AAC with Android's
 `MediaPlayer`, and saves the resume position. Settings (Bluetooth, volume cap, sleep timer,
 brightness) are reached by holding Back; they are kept on the player itself, and nothing in the
 library or on the computer sets them.

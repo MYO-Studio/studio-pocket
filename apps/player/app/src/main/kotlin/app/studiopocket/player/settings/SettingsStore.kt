@@ -21,8 +21,18 @@ class SettingsStore(private val context: Context) {
         get() = prefs.getInt(KEY_VOLUME_CAP, VolumeCap.NONE)
         set(value) { prefs.edit().putInt(KEY_VOLUME_CAP, value).commit() }
 
+    /** The click sound on or off ([ClickSound]); null until it has been taken over from the system value. */
+    var clickSound: Boolean?
+        get() = if (prefs.contains(KEY_CLICK_SOUND)) prefs.getBoolean(KEY_CLICK_SOUND, false) else null
+        set(value) {
+            val edit = prefs.edit()
+            if (value == null) edit.remove(KEY_CLICK_SOUND) else edit.putBoolean(KEY_CLICK_SOUND, value)
+            edit.commit()
+        }
+
     companion object {
         private const val PREFS = "settings"
         private const val KEY_VOLUME_CAP = "volume_cap"
+        private const val KEY_CLICK_SOUND = "click_sound"
     }
 }

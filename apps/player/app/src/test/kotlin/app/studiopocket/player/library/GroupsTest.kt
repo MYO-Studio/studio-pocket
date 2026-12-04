@@ -176,4 +176,41 @@ class GroupsTest {
         val r = Groups.build(library, recentMode, listOf("songs"), Fixtures.root).groups
         assertEquals(listOf("image", "songs", "bedtime"), faces(r[1]))
     }
+
+    // --- the order of All (groups.json's optional "allOrder", from 0.13.0) ---
+
+    @Test
+    fun allOrderIsReadFromTheGroupsFileAndIsEmptyWhenThereIsNone() {
+        assertEquals(listOf("songs", "bedtime", "gone"), Groups.parseAllOrder("""{$header,"groups":[],"allOrder":["songs","bedtime","gone","songs","Not An Id"]}"""))
+        assertTrue(Groups.parseAllOrder(file()).isEmpty())
+        assertTrue(Groups.parseAllOrder("{ nope").isEmpty())
+        assertTrue(Groups.parseAllOrder("""{"format":"other","formatVersion":1,"allOrder":["songs"]}""").isEmpty())
+        assertTrue(Groups.parseAllOrder("""{$header,"groups":[],"allOrder":"songs"}""").isEmpty())
+    }
+
+    @Test
+    fun allFollowsTheChosenOrderThenTheRestInLibraryOrder() {
+        val ids = library.map { it.id }
+        assertTrue(ids.size >= 2)
+        val reversed = ids.reversed()
+        // Every playlist named: exactly that order. Ids not on the player are skipped.
+        assertEquals(reversed, Groups.ordered(library, listOf("not-here") + reversed).map { it.id })
+        // Only the last named: it comes first, the others follow as they were.
+        assertEquals(listOf(ids.last()) + ids.dropLast(1), Groups.ordered(library, listOf(ids.last())).map { it.id })
+        // None chosen: library order, the very same list.
+        assertTrue(Groups.ordered(library, emptyList()) === library)
+    }
+
+    @Test
+    fun theAllGroupUsesTheChosenOrderInFlatModeAndWithGroups() {
+        val reversed = library.map { it.id }.reversed()
+        val flat = Groups.build(library, emptyList(), emptyList(), Fixtures.root, reversed)
+        assertTrue(flat.flat)
+        assertEquals(reversed, flat.groups.single().playlists.map { it.id })
+        val defs = Groups.parse(file(group("g-a", library.first().id)))
+        val grouped = Groups.build(library, defs, emptyList(), Fixtures.root, reversed)
+        assertEquals(reversed, grouped.groups.last().playlists.map { it.id })
+        // A user group keeps its own order, whatever All's is.
+        assertEquals(listOf(library.first().id), grouped.groups.first { it.key == "g-a" }.playlists.map { it.id })
+    }
 }

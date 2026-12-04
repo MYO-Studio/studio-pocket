@@ -114,6 +114,28 @@ describe('moves and removals', () => {
         expect(await readFile(path.join(roots.internal, 'state/bedtime.json'), 'utf8')).toBe('{"kept":true}');
     });
 
+    it('a playlist keeps the date it was first put on the player when it moves to the card', async () => {
+        const first = await planAcross(nodeSyncFs, roots, { send: (await sourceFromFixtures(['bedtime'])).playlists, remove: [] }, opts());
+        await applyAcross(nodeSyncFs, first, { generator: 'test', ...opts(), now: () => new Date('2026-11-01T09:00:00Z') });
+        const added = async (root: string) => (await checkLibrary(root)).index?.playlists.find((p) => p.id === 'bedtime')?.addedAt;
+        expect(await added(roots.internal)).toBe('2026-11-01T09:00:00.000Z');
+        // The same outgrowing update as above, a month later.
+        const source = await sourceFromFixtures(['bedtime']);
+        const track = source.playlists[0]!.tracks[0]!;
+        const bigger = path.join(internalVol, '..', `${path.basename(internalVol)}-ch1-date.mp3`);
+        const bytes = Buffer.concat([await readFile(track.localPath), Buffer.alloc(2 * KB)]);
+        await writeFile(bigger, bytes);
+        track.localPath = bigger;
+        track.entry.sizeBytes = bytes.length;
+        track.entry.sha256 = (await import('node:crypto')).createHash('sha256').update(bytes).digest('hex');
+        free = { internal: KB, card: null };
+        const plan = await planAcross(nodeSyncFs, roots, { send: source.playlists, remove: [] }, opts());
+        const result = await applyAcross(nodeSyncFs, plan, { generator: 'test', ...opts(), now: () => new Date('2026-12-01T09:00:00Z') });
+        await rm(bigger, { force: true });
+        expect(result.moved).toEqual([{ id: 'bedtime', from: 'internal', to: 'card' }]);
+        expect(await added(roots.card!)).toBe('2026-11-01T09:00:00.000Z');
+    });
+
     it('removing a card playlist deletes its state on internal', async () => {
         free = { internal: (await sizeOf('bedtime')) + KB, card: null };
         await send(await sourceFromFixtures(['bedtime', 'songs']));

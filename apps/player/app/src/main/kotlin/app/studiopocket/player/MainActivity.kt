@@ -41,23 +41,28 @@ import app.studiopocket.player.library.MergedLibrary
 import app.studiopocket.player.library.Pairing
 import app.studiopocket.player.library.PlaylistGroup
 import app.studiopocket.player.library.PlayMode
+import app.studiopocket.player.library.PlaybackState
 import app.studiopocket.player.library.CoverProgress
 import app.studiopocket.player.library.PlaylistProgress
+import app.studiopocket.player.library.PlaylistResume
 import app.studiopocket.player.library.RecentStore
 import app.studiopocket.player.library.StateStore
 import app.studiopocket.player.library.Volumes
 import app.studiopocket.player.playback.PlaybackService
 import app.studiopocket.player.settings.AboutText
+import app.studiopocket.player.settings.ClickPlayer
 import app.studiopocket.player.settings.SettingsController
 import app.studiopocket.player.settings.SettingsPage
 import app.studiopocket.player.settings.SettingsStore
 import app.studiopocket.player.settings.VolumeCap
 import app.studiopocket.player.ui.Artwork
 import app.studiopocket.player.ui.CoverThumbs
+import app.studiopocket.player.ui.Durations
 import app.studiopocket.player.ui.BackDouble
 import app.studiopocket.player.ui.ClockText
 import app.studiopocket.player.ui.BackHold
 import app.studiopocket.player.ui.GroupsScreen
+import app.studiopocket.player.ui.KeyClick
 import app.studiopocket.player.ui.LibraryScreen
 import app.studiopocket.player.ui.LongPress
 import app.studiopocket.player.ui.ModeMenu
@@ -69,6 +74,7 @@ import app.studiopocket.player.ui.RingLag
 import app.studiopocket.player.ui.SeekHold
 import app.studiopocket.player.ui.SettingsScreen
 import app.studiopocket.player.ui.TextScreen
+import app.studiopocket.player.ui.TracksScreen
 import app.studiopocket.player.ui.Ui
 import app.studiopocket.player.ui.VolumeOverlay
 import java.io.File
@@ -81,13 +87,16 @@ import java.util.Calendar
  * holding Back for 3 s on the root screen opens settings ([BackHold], [SettingsController]).
  * Reloads the library and groups whenever storage comes back from USB or the memory card comes or
  * goes (the library is internal's playlists, then a paired card's: [MergedLibrary]), and records
- * each playlist it starts in recent.json.
+ * each playlist it starts in recent.json. Plays the key click itself, only for keys that did
+ * something ([KeyClick]).
  */
 class MainActivity : Activity(), PlaybackService.Listener {
     private val handler = Handler()
     private var nav = PlayerNav(0)
     private var library: LoadedLibrary = LoadedLibrary.empty("loading")
     private var groupDefs: List<GroupDef> = emptyList()
+    /** The chosen order of the All list (groups.json), empty for library order. */
+    private var allOrder: List<String> = emptyList()
     private var groups: GroupList = GroupList.EMPTY
     /** The recent.json order the groups were last built from. */
     private var recentIds: List<String> = emptyList()
@@ -101,11 +110,13 @@ class MainActivity : Activity(), PlaybackService.Listener {
     private val libraryScreen = LibraryScreen()
     private val groupsScreen = GroupsScreen()
     private val nowPlaying = NowPlayingScreen()
+    private val tracksScreen = TracksScreen()
     private val settingsScreen = SettingsScreen()
     private val textScreen = TextScreen()
     private val backHold = BackHold()
     private val settingsStore = SettingsStore(this)
-    private val settings = SettingsController(this, { render() }, { nav.showDiagnostics(); render() }, textScreen::wrap, TextScreen.VISIBLE)
+    private val clicks = ClickPlayer(this, settingsStore)
+    private val settings = SettingsController(this, clicks, { render() }, { nav.showDiagnostics(); render() }, textScreen::wrap, TextScreen.VISIBLE)
     /** Whether the current Back press started on the root screen; a hold that began elsewhere never opens settings. */
     private var backFromHome = false
     /** After the hold fires, the rest of that Back press (repeats and the UP) is ignored. */
@@ -119,6 +130,8 @@ class MainActivity : Activity(), PlaybackService.Listener {
     private val progressCache = HashMap<String, CoverProgress?>()
     /** The screen the last render drew, so arriving at the cover flow re-reads the saved positions. */
     private var lastRendered: PlayerNav.Screen? = null
+    /** The saved state of the playlist a track list is showing, read once per visit (not on every ring step or tick). */
+    private var listedState: Pair<String, PlaybackState?>? = null
     private val logListener: () -> Unit = { handler.post { if (nav.screen == PlayerNav.Screen.DIAGNOSTICS) renderDiagnostics() } }
 
     /** The player's own storage. State, recent and groups always live here, whatever the card does. */
@@ -193,6 +206,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
         if (action != Intent.ACTION_MEDIA_MOUNTED) {
             goneCards += volume
             if (service?.stopIfOn(volume, save = action == Intent.ACTION_MEDIA_EJECT) == true && nav.screen == PlayerNav.Screen.PLAYER) nav.showRoot()
+            // A track list of a playlist on the card closes in the reload below, when the playlist has gone.
         }
         reloadLibrary()
     }
@@ -262,6 +276,8 @@ class MainActivity : Activity(), PlaybackService.Listener {
 
     override fun onResume() {
         super.onResume()
+        // Each time we come to the front, so the window policy never clicks while we are there.
+        clicks.takeOver()
         EventLog.shared.addListener(logListener)
         registerReceiver(storageReceiver, IntentFilter().apply {
             addAction(Intent.ACTION_MEDIA_MOUNTED); addAction(Intent.ACTION_MEDIA_UNMOUNTED); addAction(Intent.ACTION_MEDIA_SHARED)
@@ -315,12 +331,20 @@ class MainActivity : Activity(), PlaybackService.Listener {
         Artwork.clear()
         PixelIcon.clear()
         progressCache.clear()
+        listedState = null
         CoverThumbs.clear()
         settings.playlistCount = library.playlists.size
         settings.card = card
         settings.cardPaired = pairing?.paired == true
         groupDefs = if (storageAvailable) Groups.load(root) else emptyList()
+        allOrder = if (storageAvailable) Groups.loadAllOrder(root) else emptyList()
+        val listed = if (nav.screen == PlayerNav.Screen.TRACKS) groups.groups.getOrNull(nav.group)?.playlists?.getOrNull(nav.selected)?.id else null
         refreshGroups(readRecent = nav.flat || nav.screen == PlayerNav.Screen.GROUPS)
+        // A track list stays open only on the playlist it was showing; if that has gone or moved, back to the covers.
+        if (nav.screen == PlayerNav.Screen.TRACKS) {
+            val now = openPlaylist
+            if (now == null || now.id != listed) nav.closeTracks() else nav.clampRow(now.manifest.tracks.size)
+        }
         Log.i(TAG, "library: ${library.playlists.size} playlists, ${library.hidden.size} hidden, problem=${library.problem}; groups: ${groups.groups.size} shown of ${groupDefs.size} defined, flat=${groups.flat}")
         library.hidden.forEach { (id, why) -> Log.w(TAG, "hidden $id: $why") }
         service?.playlist?.let { playing ->
@@ -341,11 +365,17 @@ class MainActivity : Activity(), PlaybackService.Listener {
     private fun refreshGroups(readRecent: Boolean) {
         if (!storageAvailable) recentIds = emptyList()
         else if (readRecent) recentIds = recentStore.read()
-        groups = Groups.build(library.playlists, groupDefs, recentIds, root)
+        groups = Groups.build(library.playlists, groupDefs, recentIds, root, allOrder)
         nav.setGroups(groups.groups.map { PlayerNav.Group(it.key, it.playlists.size) }, groups.flat)
     }
 
     private val openGroup: PlaylistGroup get() = groups.groups[nav.group]
+    /** The playlist the cover flow is on, which is the one a track list shows. */
+    private val openPlaylist: LoadedPlaylist? get() = groups.groups.getOrNull(nav.group)?.playlists?.getOrNull(nav.selected)
+
+    /** The playlist a track list shows is the one playing right now (not paused): its first row is Pause. */
+    private val openIsPlaying: Boolean
+        get() = service?.let { s -> s.status == PlaybackService.Status.PLAYING && s.playlist?.id != null && s.playlist?.id == openPlaylist?.id } == true
 
     /** The playlist the service has (playing or paused), if any. */
     private val currentPlaylist: LoadedPlaylist?
@@ -403,6 +433,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
             nav.openSettings()
             settings.open()
             restartAutoClose()
+            click(name, acted = true)
             render()
             return true
         }
@@ -434,6 +465,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
         if (!nav.showPlayer(group, index)) return false
         EventLog.shared.add("back twice: now playing")
         handler.removeCallbacks(browseTimeout)
+        click("KEYCODE_BACK", acted = true)
         render()
         return true
     }
@@ -442,22 +474,25 @@ class MainActivity : Activity(), PlaybackService.Listener {
     private fun onCentreKey(event: KeyEvent, name: String) {
         when (event.action) {
             KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) centreHold.press(event.downTime)
-                else if (centreHold.hold(event.eventTime)) openModeMenu()
+                else if (centreHold.hold(event.eventTime)) openModeMenu(name)
             KeyEvent.ACTION_UP -> if (centreHold.release(event.isCanceled)) onNavKey(name)
         }
     }
 
-    private fun openModeMenu() {
+    private fun openModeMenu(name: String) {
         val s = service ?: return
         if (s.playlist == null || nav.screen != PlayerNav.Screen.PLAYER) return
         if (nav.endBrowse()) handler.removeCallbacks(browseTimeout)
         view.modeMenu.open(s.mode)
         restartModeMenuIdle()
+        click(name, acted = true)
         render()
     }
 
     private fun onModeMenuKey(name: String) {
-        when (val r = view.modeMenu.onKey(name)) {
+        val r = view.modeMenu.onKey(name)
+        click(name, acted = r != ModeMenu.Result.Ignored)
+        when (r) {
             is ModeMenu.Result.Chose -> {
                 service?.setMode(r.mode)
                 EventLog.shared.add("play mode ${r.mode.id}")
@@ -490,7 +525,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
             }
             KeyEvent.ACTION_UP -> when (val r = seekHold.release(event.isCanceled)) {
                 is SeekHold.Release.Skip -> onNavKey(name)
-                is SeekHold.Release.Seek -> { service?.seekTo(r.positionMs); render() }
+                is SeekHold.Release.Seek -> { click(name, acted = service?.seekTo(r.positionMs) == true); render() }
                 SeekHold.Release.None -> render()
             }
         }
@@ -499,12 +534,28 @@ class MainActivity : Activity(), PlaybackService.Listener {
     /** A key press (down, not a repeat) for the navigation model and what it asks for. */
     private fun onNavKey(name: String) {
         val screen = nav.screen
+        val before = nav.position
         val s = service
-        val action = nav.onKey(name, hasPlayback = currentPlaylist != null, playingTrack = s?.trackIndex ?: 0, trackCount = s?.playlist?.manifest?.tracks?.size ?: 0)
+        val action = nav.onKey(
+            name, hasPlayback = currentPlaylist != null, playingTrack = s?.trackIndex ?: 0, trackCount = s?.playlist?.manifest?.tracks?.size ?: 0,
+            openTrackCount = openPlaylist?.manifest?.tracks?.size ?: 0,
+            openPlaying = openIsPlaying,
+        )
+        // Back from Now Playing lands on the track list with the playing track highlighted, when it is that playlist's list.
+        if (screen == PlayerNav.Screen.PLAYER && nav.screen == PlayerNav.Screen.TRACKS) {
+            val open = openPlaylist
+            if (open != null && open.id == currentPlaylist?.id) nav.showTracks((s?.trackIndex ?: -1) + 1, open.manifest.tracks.size)
+        }
         handler.removeCallbacks(browseTimeout)
         if (nav.browsing != null) handler.postDelayed(browseTimeout, BROWSE_IDLE_MS)
+        // Whether the key did something besides moving [nav]: a settings change, or playback acting on it.
+        var acted = false
         if (screen == PlayerNav.Screen.SETTINGS && action == PlayerNav.Action.None) {
-            if (!settings.onKey(name)) { leaveSettings(); nav.closeSettings() }
+            when (settings.onKey(name)) {
+                SettingsController.KeyResult.IGNORED -> Unit
+                SettingsController.KeyResult.HANDLED -> acted = true
+                SettingsController.KeyResult.CLOSED -> { acted = true; leaveSettings(); nav.closeSettings() }
+            }
         }
         when (action) {
             is PlayerNav.Action.PlaySelected -> openGroup.playlists.getOrNull(action.index)?.let { p ->
@@ -517,13 +568,22 @@ class MainActivity : Activity(), PlaybackService.Listener {
                 nav.focusPlaylist(openGroup.playlists.indexOfFirst { it.id == playing })
             }
             PlayerNav.Action.BackToGroups -> refreshGroups(readRecent = true)
-            PlayerNav.Action.TogglePause -> service?.togglePause()
-            PlayerNav.Action.NextTrack -> service?.next()
-            PlayerNav.Action.PreviousTrack -> service?.previous()
-            is PlayerNav.Action.PlayTrack -> service?.playTrack(action.index)
+            PlayerNav.Action.TogglePause -> acted = service?.togglePause() == true
+            PlayerNav.Action.NextTrack -> acted = service?.next() == true
+            PlayerNav.Action.PreviousTrack -> acted = service?.previous() == true
+            is PlayerNav.Action.PlayTrack -> acted = service?.playTrack(action.index) == true
+            is PlayerNav.Action.PlayFrom -> openGroup.playlists.getOrNull(action.index)?.let { p ->
+                service?.let { if (it.playFrom(p, stateStore, action.track)) recentStore.recordPlayed(p.id) }
+            }
             PlayerNav.Action.Redraw, PlayerNav.Action.None -> Unit
         }
+        if (KeyClick.clicks(name, before, nav.position, acted)) clicks.play()
         render()
+    }
+
+    /** The click for a key that did something ([KeyClick]), when Click sound is on. */
+    private fun click(name: String, acted: Boolean) {
+        if (KeyClick.clicks(name, acted)) clicks.play()
     }
 
     /** One Volume key press: a step on the music stream with no system UI or sound, then our readout. */
@@ -573,6 +633,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
         when (nav.screen) {
             PlayerNav.Screen.GROUPS -> renderGroups()
             PlayerNav.Screen.HOME -> renderHome()
+            PlayerNav.Screen.TRACKS -> renderTracks()
             PlayerNav.Screen.PLAYER -> renderPlayer()
             PlayerNav.Screen.SETTINGS -> renderSettings()
             PlayerNav.Screen.DIAGNOSTICS -> renderDiagnostics()
@@ -639,6 +700,52 @@ class MainActivity : Activity(), PlaybackService.Listener {
         return result
     }
 
+    /**
+     * The open playlist's track list. Its first row and the highlighted track come from the service
+     * when it is the loaded playlist, else from its saved state (read on each render: one small file,
+     * and only while this screen is up). The bar along the bottom is whatever is loaded.
+     */
+    private fun renderTracks() {
+        val p = openPlaylist
+        if (p == null) { nav.closeTracks(); renderHome(); return }
+        val s = service
+        val loaded = currentPlaylist
+        val tracks = p.manifest.tracks
+        val resume = if (loaded?.id == p.id && s != null) PlaylistResume.of(s.trackIndex, s.positionMs, finished = false, trackCount = tracks.size)
+            else {
+                if (lastRendered != PlayerNav.Screen.TRACKS || listedState?.first != p.id) listedState = p.id to (if (storageAvailable) stateStore.read(p.id) else null)
+                PlaylistResume.of(listedState?.second, tracks.size)
+            }
+        val mini = if (loaded != null && s != null) {
+            val playing = s.status == PlaybackService.Status.PLAYING
+            val word = if (playing) "Now Playing" else "Paused"
+            TracksScreen.Mini(
+                icon = loaded.trackIconFile(s.trackIndex),
+                title = "${s.trackIndex + 1}. ${s.currentTrackTitle}",
+                line = if (loaded.id == p.id) word else "$word • ${loaded.title}",
+                playing = playing,
+                positionMs = s.positionMs,
+                durationMs = s.durationMs,
+            )
+        } else null
+        tracksScreen.update(TracksScreen.State(
+            playlist = p,
+            subtitle = Durations.summary(tracks),
+            firstLabel = if (openIsPlaying) "Pause" else if (resume is PlaylistResume.Resume) "Resume Listening" else "Play",
+            firstPauses = openIsPlaying,
+            firstDetail = (resume as? PlaylistResume.Resume)?.let { "Track ${it.trackIndex + 1}" },
+            selected = nav.row,
+            playingTrack = if (loaded?.id == p.id) s?.trackIndex else null,
+            mini = mini,
+            batteryPercent = batteryPercent,
+            charging = charging,
+            clock = clockText(),
+        ))
+        view.screen = tracksScreen
+        handler.removeCallbacks(progressTick)
+        if (s?.status == PlaybackService.Status.PLAYING) handler.postDelayed(progressTick, 1000)
+    }
+
     private fun renderPlayer() {
         val s = service
         val status = when (s?.status) {
@@ -681,7 +788,9 @@ class MainActivity : Activity(), PlaybackService.Listener {
         view.screen = settingsScreen
     }
 
-    private val progressTick = Runnable { if (nav.screen == PlayerNav.Screen.PLAYER) renderPlayer() }
+    private val progressTick = Runnable {
+        if (nav.screen == PlayerNav.Screen.PLAYER) renderPlayer() else if (nav.screen == PlayerNav.Screen.TRACKS) renderTracks()
+    }
     /** A ring browse left alone: back to the playing track. */
     private val browseTimeout = Runnable { if (nav.endBrowse()) render() }
 
