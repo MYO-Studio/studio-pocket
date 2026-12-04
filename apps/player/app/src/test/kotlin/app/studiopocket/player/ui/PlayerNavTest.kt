@@ -39,7 +39,8 @@ class PlayerNavTest {
     // --- player screen: the ring browses tracks, the arrows skip, centre plays the browsed track ---
 
     /** On the player screen; [key] presses a key with track [playing] of 4 loaded. */
-    private fun playingNav(): PlayerNav = PlayerNav(2).apply { onKey(CENTRE) }
+    /** On the player screen: centre opens the first playlist's track list, centre again starts it. */
+    private fun playingNav(): PlayerNav = PlayerNav(2).apply { onKey(CENTRE); onKey(CENTRE) }
     private fun PlayerNav.key(name: String, playing: Int) = onKey(name, hasPlayback = true, playingTrack = playing, trackCount = 4)
 
     @Test
@@ -88,7 +89,7 @@ class PlayerNavTest {
         assertEquals(PlayerNav.Action.Redraw, nav.key(BACK, playing = 0))
         assertEquals(PlayerNav.Screen.PLAYER, nav.screen); assertEquals(null, nav.browsing)
         nav.key(BACK, playing = 0)
-        assertEquals(PlayerNav.Screen.HOME, nav.screen)
+        assertEquals(PlayerNav.Screen.TRACKS, nav.screen)
     }
 
     @Test
@@ -115,14 +116,19 @@ class PlayerNavTest {
     }
 
     @Test
-    fun centrePlaysTheSelectedPlaylistAndBackReturnsHome() {
+    fun centreOpensTheTrackListThenPlaysAndBackClimbsOutALevelAtATime() {
         val nav = PlayerNav(2)
         nav.onKey("KEYCODE_DPAD_RIGHT")
+        assertEquals(PlayerNav.Action.Redraw, nav.onKey(CENTRE))
+        assertEquals(PlayerNav.Screen.TRACKS, nav.screen)
+        assertEquals(0, nav.row)
         assertEquals(PlayerNav.Action.PlaySelected(1), nav.onKey(CENTRE))
         assertEquals(PlayerNav.Screen.PLAYER, nav.screen)
         assertEquals(PlayerNav.Action.TogglePause, nav.onKey("KEYCODE_MEDIA_PLAY_PAUSE"))
         assertEquals(PlayerNav.Action.NextTrack, nav.onKey("KEYCODE_DPAD_RIGHT"))
         assertEquals(PlayerNav.Action.PreviousTrack, nav.onKey("KEYCODE_DPAD_LEFT"))
+        assertEquals(PlayerNav.Action.Redraw, nav.onKey(BACK))
+        assertEquals(PlayerNav.Screen.TRACKS, nav.screen)
         assertEquals(PlayerNav.Action.Redraw, nav.onKey(BACK))
         assertEquals(PlayerNav.Screen.HOME, nav.screen)
         assertEquals(1, nav.selected)
@@ -198,7 +204,9 @@ class PlayerNavTest {
         assertEquals(PlayerNav.Screen.HOME, nav.screen)
         assertEquals(0, nav.selected)
         nav.onKey(NEXT)
+        nav.onKey(CENTRE)
         assertEquals(PlayerNav.Action.PlaySelected(1), nav.onKey(CENTRE))
+        nav.onKey(BACK)
         assertEquals(PlayerNav.Action.Redraw, nav.onKey(BACK))
         assertEquals(PlayerNav.Screen.HOME, nav.screen)
         assertEquals(1, nav.group)
@@ -222,6 +230,7 @@ class PlayerNavTest {
         assertEquals(5, nav.itemCount)
         repeat(5) { nav.onKey(NEXT) }
         assertEquals(4, nav.selected)
+        nav.onKey(CENTRE)
         assertEquals(PlayerNav.Action.PlaySelected(4), nav.onKey(CENTRE))
     }
 
@@ -235,8 +244,10 @@ class PlayerNavTest {
         assertFalse(nav.isRoot)
         nav.openSettings(); assertEquals(PlayerNav.Screen.HOME, nav.screen)
         nav.onKey(CENTRE)
+        nav.openSettings(); assertEquals(PlayerNav.Screen.TRACKS, nav.screen)
+        nav.onKey(CENTRE)
         nav.openSettings(); assertEquals(PlayerNav.Screen.PLAYER, nav.screen)
-        nav.onKey(BACK); nav.onKey(BACK); nav.onKey(NEXT)
+        nav.onKey(BACK); nav.onKey(BACK); nav.onKey(BACK); nav.onKey(NEXT)
         nav.openSettings(); assertEquals(PlayerNav.Screen.SETTINGS, nav.screen)
         assertEquals(PlayerNav.Action.None, nav.onKey(BACK))
         nav.showDiagnostics(); nav.onKey(BACK)
@@ -357,7 +368,7 @@ class PlayerNavTest {
     @Test
     fun showRootLeavesThePlayerForTheRightHome() {
         val nav = grouped()
-        nav.onKey(CENTRE); nav.onKey(CENTRE)
+        nav.onKey(CENTRE); nav.onKey(CENTRE); nav.onKey(CENTRE)
         assertEquals(PlayerNav.Screen.PLAYER, nav.screen)
         nav.showRoot()
         assertEquals(PlayerNav.Screen.GROUPS, nav.screen)
@@ -397,6 +408,8 @@ class PlayerNavTest {
     fun centreStillNavigatesWhilePlaying() {
         val nav = grouped()
         assertEquals(PlayerNav.Action.OpenedGroup(0), nav.onKey(CENTRE, hasPlayback = true))
+        assertEquals(PlayerNav.Action.Redraw, nav.onKey(CENTRE, hasPlayback = true))
+        assertEquals(PlayerNav.Screen.TRACKS, nav.screen)
         assertEquals(PlayerNav.Action.PlaySelected(0), nav.onKey(CENTRE, hasPlayback = true))
     }
 
@@ -410,7 +423,9 @@ class PlayerNavTest {
         assertEquals(2, nav.group)
         assertEquals(4, nav.selected)
         nav.onKey("KEYCODE_BACK")
-        assertEquals(PlayerNav.Screen.HOME, nav.screen)     // Back from Now Playing: that cover flow
+        assertEquals(PlayerNav.Screen.TRACKS, nav.screen)   // Back from Now Playing: that playlist's track list
+        nav.onKey("KEYCODE_BACK")
+        assertEquals(PlayerNav.Screen.HOME, nav.screen)     // and then its cover flow
         assertEquals(4, nav.selected)
     }
 
@@ -421,5 +436,124 @@ class PlayerNavTest {
         assertFalse(nav.showPlayer(0, 3))                   // no such playlist
         assertTrue(nav.showPlayer(0, 1))
         assertFalse(nav.showPlayer(0, 2))                   // already on Now Playing
+    }
+
+    // --- the track list: a Resume or Play row, then the playlist's tracks ---
+
+    /** On the track list of the first of two playlists, which has [tracks] tracks. */
+    private fun PlayerNav.row(key: String, tracks: Int = 3, playing: Boolean = false) = onKey(key, hasPlayback = playing, openTrackCount = tracks)
+
+    @Test
+    fun theRingMovesOverTheFirstRowAndEveryTrackAndStopsAtEitherEnd() {
+        val nav = PlayerNav(2).apply { onKey(CENTRE) }
+        assertEquals(PlayerNav.Action.None, nav.row(PREV)); assertEquals(0, nav.row)
+        assertEquals(PlayerNav.Action.Redraw, nav.row(NEXT)); assertEquals(1, nav.row)
+        nav.row(NEXT); nav.row(NEXT); assertEquals(3, nav.row)
+        assertEquals(PlayerNav.Action.None, nav.row(NEXT)); assertEquals(3, nav.row)
+        assertEquals(PlayerNav.Action.Redraw, nav.row(PREV)); assertEquals(2, nav.row)
+        // The arrow buttons are for skipping tracks on the player; here they do nothing.
+        assertEquals(PlayerNav.Action.None, nav.row("KEYCODE_DPAD_LEFT")); assertEquals(PlayerNav.Action.None, nav.row("KEYCODE_DPAD_RIGHT"))
+        assertEquals(PlayerNav.Screen.TRACKS, nav.screen); assertEquals(2, nav.row)
+    }
+
+    @Test
+    fun centreOnATrackRowStartsThatTrackAndOnTheFirstRowCarriesOn() {
+        val nav = PlayerNav(2).apply { onKey(NEXT); onKey(CENTRE) }
+        nav.row(NEXT); nav.row(NEXT)
+        assertEquals(PlayerNav.Action.PlayFrom(1, 1), nav.row("KEYCODE_ENTER"))
+        assertEquals(PlayerNav.Screen.PLAYER, nav.screen); assertEquals(null, nav.browsing)
+        nav.onKey(BACK)
+        assertEquals(PlayerNav.Screen.TRACKS, nav.screen); assertEquals(0, nav.row)
+        assertEquals(PlayerNav.Action.PlaySelected(1), nav.row(CENTRE))
+    }
+
+    @Test
+    fun playOnTheTrackListStartsTheRowOnlyWhenNothingIsLoaded() {
+        val nav = PlayerNav(2).apply { onKey(CENTRE) }
+        nav.row(NEXT)
+        // Something is playing: Play pauses it, and the list stays where it is.
+        assertEquals(PlayerNav.Action.TogglePause, nav.row(PLAY_PAUSE, playing = true))
+        assertEquals(PlayerNav.Screen.TRACKS, nav.screen); assertEquals(1, nav.row)
+        assertEquals(PlayerNav.Action.PlayFrom(0, 0), nav.row(PLAY_PAUSE))
+        assertEquals(PlayerNav.Screen.PLAYER, nav.screen)
+    }
+
+    @Test
+    fun theFirstRowOfThePlaylistThatIsPlayingPausesAndStaysOnTheList() {
+        val nav = PlayerNav(2).apply { onKey(CENTRE) }
+        assertEquals(PlayerNav.Action.TogglePause, nav.onKey(CENTRE, hasPlayback = true, openTrackCount = 3, openPlaying = true))
+        assertEquals(PlayerNav.Screen.TRACKS, nav.screen); assertEquals(0, nav.row)
+        // Paused, it is Resume again: centre carries on and shows the player.
+        assertEquals(PlayerNav.Action.PlaySelected(0), nav.onKey(CENTRE, hasPlayback = true, openTrackCount = 3, openPlaying = false))
+        assertEquals(PlayerNav.Screen.PLAYER, nav.screen)
+        // A track row starts its track whether or not the playlist is playing.
+        nav.onKey(BACK); nav.row(NEXT); nav.row(NEXT)
+        assertEquals(PlayerNav.Action.PlayFrom(0, 1), nav.onKey(CENTRE, hasPlayback = true, openTrackCount = 3, openPlaying = true))
+    }
+
+    @Test
+    fun playOnACoverStartsItWithoutTheTrackList() {
+        val nav = PlayerNav(2)
+        assertEquals(PlayerNav.Action.PlaySelected(0), nav.onKey(PLAY_PAUSE))
+        assertEquals(PlayerNav.Screen.PLAYER, nav.screen)
+    }
+
+    @Test
+    fun backFromTheTrackListReturnsToTheSameCoverAndTheNextVisitStartsAtTheTop() {
+        val nav = grouped()
+        nav.onKey(NEXT); nav.onKey(CENTRE); nav.onKey(NEXT); nav.onKey(CENTRE)
+        nav.row(NEXT, tracks = 5); nav.row(NEXT, tracks = 5)
+        assertEquals(PlayerNav.Action.Redraw, nav.onKey(BACK))
+        assertEquals(PlayerNav.Screen.HOME, nav.screen); assertEquals(1, nav.group); assertEquals(1, nav.selected)
+        nav.onKey(CENTRE)
+        assertEquals(0, nav.row)
+    }
+
+    @Test
+    fun showTracksPutsTheHighlightOnARowThatExists() {
+        val nav = PlayerNav(2).apply { onKey(CENTRE) }
+        nav.showTracks(3, trackCount = 5); assertEquals(3, nav.row)
+        nav.showTracks(9, trackCount = 5); assertEquals(5, nav.row)
+        nav.showTracks(-1, trackCount = 5); assertEquals(0, nav.row)
+        nav.showTracks(4, trackCount = 5)
+        nav.clampRow(2); assertEquals(2, nav.row)
+        // Only on the track list: elsewhere it changes nothing.
+        nav.onKey(BACK)
+        nav.showTracks(3, trackCount = 5); assertEquals(0, nav.row)
+    }
+
+    @Test
+    fun aTrackListSurvivesAReloadThatKeepsItsGroupAndClosesWhenItCannotStay() {
+        val nav = grouped()
+        nav.onKey(NEXT); nav.onKey(CENTRE); nav.onKey(NEXT); nav.onKey(CENTRE)
+        nav.row(NEXT)
+        nav.setGroups(listOf(Group("recent", 2), Group("g-a", 2), Group("g-b", 1), Group("all", 5)), flat = false)
+        assertEquals(PlayerNav.Screen.TRACKS, nav.screen); assertEquals(1, nav.selected); assertEquals(1, nav.row)
+        // Its group has gone: the groups screen.
+        nav.setGroups(listOf(Group("recent", 2), Group("g-b", 1), Group("all", 5)), flat = false)
+        assertEquals(PlayerNav.Screen.GROUPS, nav.screen); assertEquals(0, nav.row)
+        // The activity closes it when the playlist itself has gone.
+        val flat = PlayerNav(2).apply { onKey(CENTRE) }
+        flat.closeTracks()
+        assertEquals(PlayerNav.Screen.HOME, flat.screen)
+        // An emptied library leaves nothing to list.
+        val emptied = PlayerNav(2).apply { onKey(CENTRE) }
+        emptied.setGroups(listOf(Group("all", 0)), flat = true)
+        assertEquals(PlayerNav.Screen.HOME, emptied.screen)
+    }
+
+    @Test
+    fun showRootAndShowPlayerWorkFromTheTrackList() {
+        val nav = grouped()
+        nav.onKey(NEXT); nav.onKey(CENTRE); nav.onKey(NEXT); nav.onKey(CENTRE)
+        assertTrue(nav.showPlayer(3, 4))
+        assertEquals(PlayerNav.Screen.PLAYER, nav.screen); assertEquals(3, nav.group); assertEquals(4, nav.selected)
+        nav.onKey(BACK); nav.onKey(BACK); nav.onKey(BACK)
+        // The cover flow it was on when Back was pressed twice kept its place.
+        nav.onKey(PREV); nav.onKey(PREV); nav.onKey(CENTRE)
+        assertEquals(1, nav.group); assertEquals(1, nav.selected)
+        nav.onKey(CENTRE)
+        nav.showRoot()
+        assertEquals(PlayerNav.Screen.GROUPS, nav.screen); assertEquals(1, nav.group)
     }
 }

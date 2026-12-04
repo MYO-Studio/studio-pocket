@@ -134,11 +134,11 @@ class NowPlayingScreen : Screen(), Artwork.Listener, PixelIcon.Listener {
         if (!browsing && (s.status == Status.PLAYING || s.status == Status.PAUSED)) {
             // While scrubbing the elapsed time is bright, with two arrows after it pointing the way it moves.
             timePaint.color = if (s.scrub != 0) Ui.ink else Ui.inkDim
-            val elapsed = clock(s.positionMs)
+            val elapsed = Durations.clock(s.positionMs)
             c.drawText(elapsed, BAR_MARGIN, TIME_BASELINE, timePaint)
             if (s.scrub != 0) scrubGlyph(c, BAR_MARGIN + timePaint.measureText(elapsed) + SCRUB_GAP, s.scrub)
             timePaint.color = Ui.inkDim
-            val end = clock(duration)
+            val end = Durations.clock(duration)
             c.drawText(end, w - BAR_MARGIN - timePaint.measureText(end), TIME_BASELINE, timePaint)
         }
 
@@ -231,12 +231,6 @@ class NowPlayingScreen : Screen(), Artwork.Listener, PixelIcon.Listener {
         Artwork.bitmap(p)
         val average = Artwork.averageColour(p)
         return if (average == Artwork.NO_COLOUR) Ui.bg else Ui.blend(Ui.bg, average, TINT)
-    }
-
-    private fun clock(ms: Long): String {
-        val total = ms / 1000
-        val h = total / 3600; val m = (total % 3600) / 60; val sec = total % 60
-        return if (h > 0) String.format("%d:%02d:%02d", h, m, sec) else String.format("%d:%02d", m, sec)
     }
 
     private companion object {

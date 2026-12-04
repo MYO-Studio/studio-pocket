@@ -158,6 +158,32 @@ class PlaybackService : Service(), MediaPlayer.OnCompletionListener, MediaPlayer
         startTrack()
     }
 
+    /**
+     * Starts [target] at its track [index] from that track's beginning: a row picked from the track
+     * list. The track that is already playing or paused is left where it is (and resumed if paused),
+     * so picking it only opens the player; another track of the loaded playlist is [playTrack]. A
+     * different playlist is loaded as [play] loads it (the old one's position saved, its own play mode
+     * kept) but starting here, not at its saved place. False for a track that does not exist.
+     */
+    fun playFrom(target: LoadedPlaylist, store: StateStore, index: Int): Boolean {
+        if (index !in target.manifest.tracks.indices) return false
+        stateStore = store
+        if (playlist?.id == target.id && (status == Status.PAUSED || status == Status.PLAYING)) {
+            if (index != trackIndex) return playTrack(index)
+            if (status == Status.PAUSED) resume()
+            return true
+        }
+        stopInternal(save = true)
+        playlist = target
+        mode = store.read(target.id)?.mode ?: PlayMode.NORMAL
+        shuffle.reset()
+        trackIndex = index
+        pendingSeekMs = 0L
+        consecutiveErrors = 0
+        startTrack()
+        return true
+    }
+
     /** False when there was nothing to do (nothing loaded, or a track still preparing). */
     fun togglePause(): Boolean {
         when (status) {

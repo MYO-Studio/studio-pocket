@@ -39,4 +39,11 @@ class BackDoubleTest {
         s.onPress(0, Screen.SETTINGS)
         assertFalse(s.onPress(100, Screen.SETTINGS))
     }
+
+    @Test fun aTrackListCountsLikeACoverFlow() {
+        val d = BackDouble()
+        // The first Back leaves the track list for its cover flow; the second, there, jumps.
+        assertFalse(d.onPress(1_000, Screen.TRACKS))
+        assertTrue(d.onPress(1_200, Screen.HOME))
+    }
 }
