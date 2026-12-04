@@ -456,3 +456,41 @@ describe('storage', () => {
         expect(await exists(stray)).toBe(false);
     });
 });
+
+describe('the date a playlist was first put on the player', () => {
+    const added = async () => Object.fromEntries(((await checkLibrary(root)).index?.playlists ?? []).map((p) => [p.id, p.addedAt]));
+    const at = (iso: string) => ({ generator: 'test', now: () => new Date(iso) });
+
+    it('is set when a playlist is new, and kept when it is sent again, updated or left alone', async () => {
+        await applySync(await planFor(root, await sourceFromFixtures(['bedtime'])), at('2026-11-01T09:00:00Z'));
+        expect(await added()).toEqual({ bedtime: '2026-11-01T09:00:00.000Z' });
+        // Sent again with another playlist: the new one is dated now, the old one keeps its date.
+        await applySync(await planFor(root, await sourceFromFixtures(['bedtime', 'songs'])), at('2026-11-20T09:00:00Z'));
+        expect(await added()).toEqual({ bedtime: '2026-11-01T09:00:00.000Z', songs: '2026-11-20T09:00:00.000Z' });
+        // An update (a changed track) is not a new arrival.
+        const changed = await sourceFromFixtures(['bedtime', 'songs']);
+        await replaceTrack(changed, 'ch1', await sameSizeChanged('ch1'));
+        const plan = await planFor(root, changed);
+        expect(plan.playlists.find((p) => p.id === 'bedtime')?.kind).toBe('update');
+        await applySync(plan, at('2026-12-01T09:00:00Z'));
+        expect(await added()).toEqual({ bedtime: '2026-11-01T09:00:00.000Z', songs: '2026-11-20T09:00:00.000Z' });
+    });
+
+    it('stays unknown for a playlist put on before dates were kept', async () => {
+        await applySync(await planFor(root, await sourceFromFixtures(['bedtime'])), at('2026-11-01T09:00:00Z'));
+        // As an older Studio Pocket wrote it: no addedAt in the index.
+        const file = path.join(root, 'library.json');
+        const index = JSON.parse(await readFile(file, 'utf8')) as { playlists: Record<string, unknown>[] };
+        for (const p of index.playlists) delete p.addedAt;
+        await writeFile(file, JSON.stringify(index));
+        await applySync(await planFor(root, await sourceFromFixtures(['bedtime', 'songs'])), at('2026-12-01T09:00:00Z'));
+        expect(await added()).toEqual({ bedtime: undefined, songs: '2026-12-01T09:00:00.000Z' });
+    });
+
+    it('is new again for a playlist that was removed and put back', async () => {
+        await applySync(await planFor(root, await sourceFromFixtures(['bedtime'])), at('2026-11-01T09:00:00Z'));
+        await applySync(await planTransfer(root, { send: [], remove: ['bedtime'] }), at('2026-11-05T09:00:00Z'));
+        await applySync(await planFor(root, await sourceFromFixtures(['bedtime'])), at('2026-12-01T09:00:00Z'));
+        expect(await added()).toEqual({ bedtime: '2026-12-01T09:00:00.000Z' });
+    });
+});

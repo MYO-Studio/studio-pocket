@@ -196,6 +196,11 @@ export async function applyAcross(fs: SyncFs, plan: AcrossPlan, options: ApplyOp
     const stateRoot = plan.roots.internal;
     const perVolume: Partial<Record<Volume, ApplyResult>> = {};
     const result: AcrossResult = { perVolume, written: [], removed: [], moved: [], skipped: [], warnings: [] };
+    // A playlist moving to the other volume keeps the date it was first put on the player (internal's wins if both say).
+    const addedAt = new Map<string, string>();
+    for (const v of ['card', 'internal'] as const) {
+        for (const e of plan.before.perVolume[v]?.index?.playlists ?? []) if (e.addedAt) addedAt.set(e.id, e.addedAt);
+    }
     let offset = 0;
     for (const v of ['card', 'internal'] as const) {
         const p = plan.plans[v];
@@ -203,7 +208,7 @@ export async function applyAcross(fs: SyncFs, plan: AcrossPlan, options: ApplyOp
         const base = offset;
         const { onProgress } = options;
         const applied = await applySync(fs, p, {
-            ...options, stateRoot,
+            ...options, stateRoot, addedAt,
             ...(onProgress ? { onProgress: (e: ProgressEvent) => onProgress({ ...e, bytesDone: base + e.bytesDone, bytesTotal: plan.bytesToCopy }) } : {}),
         });
         offset += p.bytesToCopy;

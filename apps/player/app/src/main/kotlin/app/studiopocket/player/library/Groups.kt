@@ -100,6 +100,35 @@ object Groups {
         return defs
     }
 
+    /**
+     * The chosen order of the All list (groups.json's optional "allOrder"), or empty when the file
+     * is missing, unreadable or has none: All is then in library order.
+     */
+    fun loadAllOrder(root: File): List<String> {
+        val file = File(root, LibraryFormat.GROUPS_FILE)
+        if (!file.isFile) return emptyList()
+        return try { parseAllOrder(file.readText()) } catch (e: Exception) { emptyList() }
+    }
+
+    fun parseAllOrder(text: String): List<String> {
+        val o = try { JSONObject(text) } catch (e: JSONException) { return emptyList() }
+        if (!LibraryParser.hasHeader(o, LibraryFormat.GROUPS)) return emptyList()
+        return idList(o.optJSONArray("allOrder"), Int.MAX_VALUE)
+    }
+
+    /**
+     * [playlists] in the chosen order: the ones [order] names first, in its order, then the rest as
+     * they were (the player's storage, then its card). Ids not on the player are skipped.
+     */
+    fun ordered(playlists: List<LoadedPlaylist>, order: List<String>): List<LoadedPlaylist> {
+        if (order.isEmpty()) return playlists
+        val byId = HashMap<String, LoadedPlaylist>()
+        for (p in playlists) byId[p.id] = p
+        val named = LinkedHashSet<String>()
+        val first = order.mapNotNull { id -> byId[id]?.takeIf { named.add(id) } }
+        return first + playlists.filter { it.id !in named }
+    }
+
     /** The valid, distinct ids among the first [max] entries of [raw]. */
     internal fun idList(raw: JSONArray?, max: Int): List<String> {
         if (raw == null) return emptyList()
@@ -114,9 +143,10 @@ object Groups {
     /**
      * The visible groups. User groups keep only playlists that are on the player (first group
      * wins), in file order, and are hidden when that leaves nothing. Recent is [recent] filtered
-     * to the player and capped at [LibraryFormat.RECENT_KEEP]. All is the library in order.
+     * to the player and capped at [LibraryFormat.RECENT_KEEP]. All is the library in [allOrder]
+     * ([ordered]), which is library order when none has been chosen.
      */
-    fun build(playlists: List<LoadedPlaylist>, defs: List<GroupDef>, recent: List<String>, root: File): GroupList {
+    fun build(playlists: List<LoadedPlaylist>, defs: List<GroupDef>, recent: List<String>, root: File, allOrder: List<String> = emptyList()): GroupList {
         val byId = HashMap<String, LoadedPlaylist>()
         for (p in playlists) byId[p.id] = p
         val claimed = HashSet<String>()
@@ -127,7 +157,8 @@ object Groups {
             val icon = def.icon?.let { File(root, it) }?.takeIf { it.isFile }
             user += PlaylistGroup(PlaylistGroup.Kind.USER, def.id, def.title, icon, members, faces(def, members, recent, root))
         }
-        val all = PlaylistGroup(PlaylistGroup.Kind.ALL, ALL_KEY, ALL_TITLE, null, playlists, coverStack(null, playlists))
+        val inOrder = ordered(playlists, allOrder)
+        val all = PlaylistGroup(PlaylistGroup.Kind.ALL, ALL_KEY, ALL_TITLE, null, inOrder, coverStack(null, inOrder))
         if (user.isEmpty() && !SHOW_GROUPS_WITHOUT_USER_GROUPS) return GroupList(listOf(all), true)
         val recentPlaylists = recent.distinct().mapNotNull { byId[it] }.take(LibraryFormat.RECENT_KEEP)
         val recentGroup = PlaylistGroup(PlaylistGroup.Kind.RECENT, RECENT_KEY, RECENT_TITLE, null, recentPlaylists, coverStack(null, recentPlaylists))

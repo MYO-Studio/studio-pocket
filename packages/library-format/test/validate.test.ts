@@ -73,3 +73,30 @@ describe('track icons', () => {
         expect(() => validateTrack({ ...base, icon: '../a.png' })).toThrow();
     });
 });
+
+describe('added in 0.13.0: when a playlist was put on, and the order of All', () => {
+    const entry = { id: 'bedtime', title: 'Bedtime', dir: 'playlists/bedtime', trackCount: 3, totalBytes: 10, manifestSha256: 'a'.repeat(64) };
+    const index = (extra: Record<string, unknown>) => ({ format: 'studiopocket-library', formatVersion: 1, generatedAt: 'x', generator: 'y', playlists: [{ ...entry, ...extra }] });
+    const groups = (extra: Record<string, unknown>) => ({ format: 'studiopocket-groups', formatVersion: 1, updatedAt: 'x', generator: 'y', groups: [{ id: 'g-a', title: 'A', icon: null, playlists: ['bedtime'] }], ...extra });
+
+    it('an index entry may say when the playlist was added; anything that is not a date reads as not known', () => {
+        expect(validateLibraryIndex(index({ addedAt: '2026-12-04T15:30:00Z' })).playlists[0]!.addedAt).toBe('2026-12-04T15:30:00Z');
+        expect(validateLibraryIndex(index({})).playlists[0]).toEqual(entry);
+        for (const bad of ['yesterday', '', 12, null, '2026-12-04T15:30:00Z'.padEnd(60, ' ')]) expect(validateLibraryIndex(index({ addedAt: bad })).playlists[0]).toEqual(entry);
+    });
+
+    it('a group may say when it was made; anything that is not a date reads as not known', () => {
+        const made = (createdAt: unknown) => validateGroups(groups({ groups: [{ id: 'g-a', title: 'A', icon: null, playlists: [], createdAt }] })).groups[0]!;
+        expect(made('2026-12-04T15:30:00Z').createdAt).toBe('2026-12-04T15:30:00Z');
+        for (const bad of ['last week', '', 12, null, undefined]) expect(made(bad)).not.toHaveProperty('createdAt');
+    });
+
+    it('groups.json may carry the order of All: unique ids, which may also be in a group or not on the player', () => {
+        expect(validateGroups(groups({})).allOrder).toBeUndefined();
+        expect(validateGroups(groups({ allOrder: ['songs', 'bedtime', 'gone'] })).allOrder).toEqual(['songs', 'bedtime', 'gone']);
+        expect(validateGroups(groups({ allOrder: [] })).allOrder).toEqual([]);
+        expect(() => validateGroups(groups({ allOrder: ['songs', 'songs'] }))).toThrow(/unique/);
+        expect(() => validateGroups(groups({ allOrder: ['Not An Id'] }))).toThrow(/invalid id/);
+        expect(() => validateGroups(groups({ allOrder: 'songs' }))).toThrow(/allOrder must be an array/);
+    });
+});

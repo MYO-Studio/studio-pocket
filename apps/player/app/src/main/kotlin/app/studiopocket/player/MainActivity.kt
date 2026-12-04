@@ -95,6 +95,8 @@ class MainActivity : Activity(), PlaybackService.Listener {
     private var nav = PlayerNav(0)
     private var library: LoadedLibrary = LoadedLibrary.empty("loading")
     private var groupDefs: List<GroupDef> = emptyList()
+    /** The chosen order of the All list (groups.json), empty for library order. */
+    private var allOrder: List<String> = emptyList()
     private var groups: GroupList = GroupList.EMPTY
     /** The recent.json order the groups were last built from. */
     private var recentIds: List<String> = emptyList()
@@ -335,6 +337,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
         settings.card = card
         settings.cardPaired = pairing?.paired == true
         groupDefs = if (storageAvailable) Groups.load(root) else emptyList()
+        allOrder = if (storageAvailable) Groups.loadAllOrder(root) else emptyList()
         val listed = if (nav.screen == PlayerNav.Screen.TRACKS) groups.groups.getOrNull(nav.group)?.playlists?.getOrNull(nav.selected)?.id else null
         refreshGroups(readRecent = nav.flat || nav.screen == PlayerNav.Screen.GROUPS)
         // A track list stays open only on the playlist it was showing; if that has gone or moved, back to the covers.
@@ -362,7 +365,7 @@ class MainActivity : Activity(), PlaybackService.Listener {
     private fun refreshGroups(readRecent: Boolean) {
         if (!storageAvailable) recentIds = emptyList()
         else if (readRecent) recentIds = recentStore.read()
-        groups = Groups.build(library.playlists, groupDefs, recentIds, root)
+        groups = Groups.build(library.playlists, groupDefs, recentIds, root, allOrder)
         nav.setGroups(groups.groups.map { PlayerNav.Group(it.key, it.playlists.size) }, groups.flat)
     }
 

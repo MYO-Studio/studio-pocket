@@ -41,12 +41,20 @@ Readers ignore `.part` names; the sync engine deletes them.
   "playlists": [
     { "id": "bedtime", "title": "Bedtime stories", "dir": "playlists/bedtime",
       "trackCount": 3, "totalBytes": 73872,
-      "manifestSha256": "<sha256 of playlists/bedtime/manifest.json>" }
+      "manifestSha256": "<sha256 of playlists/bedtime/manifest.json>",
+      "addedAt": "2026-12-04T15:30:00Z" }
   ]
 }
 ```
 
-`dir` must equal `playlists/<id>`. Order is display order.
+`dir` must equal `playlists/<id>`. Order is display order (All's, unless `groups.json` has an
+`allOrder`).
+
+`addedAt` (optional, added 0.13.0) is when the playlist was first put on this player. The writer
+sets it when a playlist is new to the player and carries it forward unchanged when the playlist is
+sent again or moves between the player's storage and its memory card. A playlist put on before
+0.13.0 has none; readers treat that as "not known". The player does not use it; it is there so the
+desktop can sort by date added.
 
 ### `playlists/<id>/manifest.json`
 
@@ -157,6 +165,8 @@ Fixtures: `fixtures/library/STUDIOPOCKET/{groups.json,groups/,recent.json}` and
 | `playlists`: ids, unique within the group, and a playlist is in at most one group | Folder semantics. The validator rejects a playlist in two groups; the player lets the first win. |
 | Ids not in `library.json` are allowed | Removing a playlist never breaks groups. A writer takes a playlist's id out of its group when it removes the playlist, prunes ids its own edit names that aren't on the player, and keeps ids the saved file had that it can't see (they may be on a memory card that isn't connected). |
 | Order of `groups` is order on the player; order of `playlists` is the group's cover-flow order | Explicit, set by the writer. |
+| `createdAt` optional (added 0.13.0), ignored by the player | When the group was made, so the desktop can sort groups by it. A group made before 0.13.0 has none. |
+| `allOrder` optional (added 0.13.0): unique playlist ids, the order of the All list | All is otherwise in library order (the player's storage, then its card), which is the order things were sent. Named playlists come first in this order; the rest follow in library order; ids not on the player are skipped. It lives here, not in `library.json`, because All spans both volumes and this file is on the player's own storage. A player that predates it ignores it. |
 | `display`, `image`, `covers` optional | How the group's tile looks; see below. |
 
 #### How a group's tile looks (added 2026-11, still format version 1)
