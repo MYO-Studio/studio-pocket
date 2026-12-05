@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 Ashworth Digital Ltd
+// This file is part of Studio Pocket. It is licensed under GPL-3.0-only, or under a
+// commercial licence from Ashworth Digital Ltd (see COPYING.commercial).
+
+import { createHash } from 'node:crypto';
+import { chmod, copyFile, mkdir, mkdtemp, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import {
+    DEVICE_DIR, executeWrite, InstallerError, loadDeviceReadReport, planWrite, prepareInstallFromDevice, prepareUpgradeFromDevice, readDeviceSystem,
+    UnconfirmedPlayerError, WrongPlayerError, type DeviceReadCallbacks, type PrepareCallbacks,
+} from '../src/installer.js';
+import type { FirmwareManifest } from '../src/manifest.js';
+import type { MtkProgress } from '../src/mtk.js';
+import { debugfsScript, findSpFlash, findTool, loadManifest, locateE2fsTools, nodePlatform, run, runSpFlash, sha256File, SPFLASH_DIR_ENV, SPFLASH_LOG_DIR_ENV } from '../src/node.js';
+import { isContentUnit, SP_FLASH_DA, SP_FLASH_EXE, SP_FLASH_SCHEMA, SP_SCATTER_FILE, spFlashXml } from '../src/spflash.js';
+import { currentUnit, readUnit } from '../src/units.js';
+import { fixture } from './fake-apk.js';
+
+/**
+ * The SP Flash Tool path end to end on a synthetic eMMC: a file plays the storage, and a stand-in
+ * for flash_tool.exe (test/fixtures/fake-flash-tool.sh) reads the same XML the real tool reads and
+ * prints the lines the real tool prints. What this proves is the engine: the session shapes, the
+ * order of the sessions, what each result is taken to mean. It cannot prove the real tool behaves
+ * like the stand-in; docs/development/flashing-windows.md lists what only a Windows computer and
+ * a player can show.
+ */
+const manifestPath = new URL('../src/manifests/y2-stock-3.2.0-fm.json', import.meta.url).pathname;
+const fakeTool = new URL('./fixtures/fake-flash-tool.sh', import.meta.url).pathname;
+const mke2fs = await findTool('mke2fs');
+const python = await findTool('python3');
+const available = Boolean(mke2fs && python && process.platform !== 'win32' && (await locateE2fsTools().catch(() => null)));
+
+const BUILD = '1700000001';
+const OFFSET = 0x400000;           // the manifest's linearAddressOffset: the most a shift can be
+const ANDROID_PHYS = 0x100000;     // the table's ANDROID address inside the user area
+const USER_START = 0x480000;       // where the user area starts in the file that plays the storage
+const SYSTEM_MB = 24;
+const CACHE_MB = 8;
+const SYSTEM_BYTES = SYSTEM_MB << 20;
+const SYSTEM_AT = USER_START + ANDROID_PHYS;
+
+async function makeFs(image: string, sizeMb: number, files: Record<string, string> = {}): Promise<void> {
+    const made = await run(mke2fs!, ['-q', '-t', 'ext4', '-L', 'system', '-b', '4096', '-O', '^has_journal', image, `${sizeMb}M`]);
+    expect(made.code, made.stderr).toBe(0);
+    const script = ['mkdir /priv-app', 'mkdir /app'];
+    for (const [name, host] of Object.entries(files)) script.push(`cd /${path.dirname(name) === '.' ? '' : path.dirname(name)}`, `write "${host}" ${path.basename(name)}`);
+    await debugfsScript(null, image, script, true);
+}
+
+interface Rig { dir: string; device: string; toolDir: string; record: string; manifest: FirmwareManifest; apk: string; firmwareDir: string; systemImage: string }
+
+async function buildRig(dir: string, opts: { build?: string; tableSector?: boolean; device?: string } = {}): Promise<Rig> {
+    await mkdir(dir, { recursive: true });
+    const launcher = path.join(dir, 'MyLauncher.apk');
+    const apk = path.join(dir, 'Studio Pocket.apk');
+    const buildProp = path.join(dir, 'build.prop');
+    await writeFile(launcher, Buffer.alloc(200 * 1024, 0x41));
+    await writeFile(apk, fixture('signed-apksigner.apk'));
+    await writeFile(buildProp, [`ro.build.version.incremental=eng.build.${opts.build ?? BUILD}`, 'ro.build.display.id=Y2-v9.9.9', `ro.build.fingerprint=Y2/Y2/Y2:4.4.2/KOT49H/${opts.build ?? BUILD}:user/test-keys`, 'fmradio.driver.enable=1', '# comment', ''].join('\n'));
+    const systemImage = path.join(dir, 'unit-system.img');
+    await makeFs(systemImage, SYSTEM_MB, { 'priv-app/MyLauncher.apk': launcher, 'build.prop': buildProp });
+    const cacheImage = path.join(dir, 'unit-cache.img');
+    await makeFs(cacheImage, CACHE_MB);
+
+    const device = path.join(dir, opts.device ?? 'emmc.bin');
+    const fh = await open(device, 'w');
+    await fh.truncate(SYSTEM_AT + SYSTEM_BYTES + (CACHE_MB << 20) + OFFSET + 0x200000);
+    await fh.write(await readFile(systemImage), 0, SYSTEM_BYTES, SYSTEM_AT);
+    await fh.write(await readFile(cacheImage), 0, CACHE_MB << 20, SYSTEM_AT + SYSTEM_BYTES);
+    // The first sector of the user area is a DOS partition table on these players.
+    if (opts.tableSector !== false) await fh.write(Buffer.from([0x55, 0xaa]), 0, 2, USER_START + 510);
+    await fh.close();
+
+    const toolDir = path.join(dir, 'SP Flash Tool');
+    await mkdir(toolDir, { recursive: true });
+    await copyFile(fakeTool, path.join(toolDir, SP_FLASH_EXE));
+    await chmod(path.join(toolDir, SP_FLASH_EXE), 0o755);
+    await writeFile(path.join(toolDir, SP_FLASH_DA), 'not an agent');
+    await writeFile(path.join(toolDir, SP_FLASH_SCHEMA), '<schema/>');
+
+    const base = await loadManifest(manifestPath);
+    const manifest: FirmwareManifest = {
+        ...base,
+        firmwareVersion: 'synthetic',
+        linearAddressOffset: `0x${OFFSET.toString(16)}`,
+        platform: { ...base.platform, customBuildVersion: opts.build ?? BUILD },
+        stockLauncher: { ...base.stockLauncher, sizeBytes: 200 * 1024, sha256: await sha256File(launcher) },
+        partitions: base.partitions.map((p) => p.name === 'ANDROID' ? { ...p, physicalStart: `0x${ANDROID_PHYS.toString(16)}`, size: `0x${SYSTEM_BYTES.toString(16)}` } : p.name === 'CACHE' ? { ...p, physicalStart: `0x${(ANDROID_PHYS + SYSTEM_BYTES).toString(16)}` } : p),
+    };
+    return { dir, device, toolDir, record: path.join(dir, 'sessions.txt'), manifest, apk, firmwareDir: path.join(dir, 'firmware dir'), systemImage };
+}
+
+const ENV_KEYS = [SPFLASH_DIR_ENV, SPFLASH_LOG_DIR_ENV, 'FAKE_SP_DEVICE', 'FAKE_SP_USER_START', 'FAKE_SP_SHIFT', 'FAKE_SP_PMT', 'FAKE_SP_REFUSE', 'FAKE_SP_FAIL', 'FAKE_SP_LINGER', 'FAKE_SP_SILENT', 'FAKE_SP_LOG_DIR', 'FAKE_SP_RECORD'];
+
+function connect(rig: Rig, extra: Record<string, string> = {}): void {
+    for (const key of ENV_KEYS) delete process.env[key];
+    Object.assign(process.env, { [SPFLASH_DIR_ENV]: rig.toolDir, FAKE_SP_DEVICE: rig.device, FAKE_SP_USER_START: String(USER_START), FAKE_SP_RECORD: rig.record, ...extra });
+}
+
+const readCb = (): DeviceReadCallbacks & { lines: string[]; percents: number[] } => {
+    const lines: string[] = []; const percents: number[] = [];
+    return { lines, percents, log: (l) => { lines.push(l); }, stage: () => undefined, progress: () => undefined, mtk: (p) => { if (p?.phase === 'read' && p.percent !== null) percents.push(p.percent); } };
+};
+const prepCb = (): PrepareCallbacks => ({ log: () => undefined, stage: () => undefined, progress: () => undefined });
+const read = (rig: Rig, cb = readCb()) => readDeviceSystem(nodePlatform, { firmwareDir: rig.firmwareDir, manifests: [rig.manifest], backend: 'spflash' }, cb);
+const sessions = async (rig: Rig): Promise<string[]> => (await readFile(rig.record, 'utf8').catch(() => '')).split('\n').filter(Boolean).map((line) => line.replace(/ power=.*$/, ''));
+const sha = (data: Uint8Array) => createHash('sha256').update(data).digest('hex');
+async function deviceSystem(rig: Rig, device = rig.device): Promise<string> {
+    const fh = await open(device, 'r');
+    const buf = Buffer.alloc(SYSTEM_BYTES);
+    await fh.read(buf, 0, SYSTEM_BYTES, SYSTEM_AT);
+    await fh.close();
+    return sha(buf);
+}
+async function prepared(rig: Rig): Promise<void> {
+    await read(rig);
+    await prepareInstallFromDevice(nodePlatform, { firmwareDir: rig.firmwareDir, apk: rig.apk }, prepCb());
+}
+const write = async (rig: Rig, action: 'install' | 'restore' | 'upgrade' = 'install', onMtk?: (p: MtkProgress | null, line: string) => void) =>
+    executeWrite(nodePlatform, await planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action }), onMtk);
+
+describe.skipIf(!available)('setting a player up through SP Flash Tool', () => {
+    let dir: string;
+    let rig: Rig;
+    beforeEach(async () => {
+        dir = await mkdtemp(path.join(os.tmpdir(), 'sp-installer-'));
+        rig = await buildRig(dir);
+        connect(rig);
+    });
+    afterEach(async () => {
+        for (const key of ENV_KEYS) delete process.env[key];
+        await rm(dir, { recursive: true, force: true });
+    });
+
+    it('reads the player, files it by its software and keeps its system image exactly', async () => {
+        const cb = readCb();
+        const report = await read(rig, cb);
+        expect(report.state).toBe('stock');
+        if (report.state !== 'stock') return;
+        expect(isContentUnit(report.unitId)).toBe(true);
+        expect(report).toMatchObject({ backend: 'spflash', emmcCid: null });
+        expect(report.layout).toMatchObject({ addressSpace: 'spflash-user', addressShift: 0, trustedForWrite: true });
+        expect(report.layout.android).toMatchObject({ start: ANDROID_PHYS, size: SYSTEM_BYTES });
+        expect(report.stockSha256).toBe(await sha256File(rig.systemImage));
+        expect(await currentUnit(nodePlatform, rig.firmwareDir)).toBe(report.unitId);
+        expect(await readUnit(nodePlatform, rig.firmwareDir, report.unitId)).toMatchObject({ backend: 'spflash', emmcCid: null, anchor: { path: '/build.prop' } });
+        expect(cb.lines.some((l) => l.includes('reads this player at the partition table’s own addresses'))).toBe(true);
+        expect(cb.percents.at(-1)).toBe(100);
+        expect(cb.percents).toEqual([...cb.percents].sort((a, b) => a - b));
+        // One session: the player's own scatter loaded, an image list that loads nothing, read-backs only.
+        expect(await sessions(rig)).toEqual([`scatter=${SP_SCATTER_FILE} roms=list download=0 reads=1`]);
+        expect(await readdir(path.join(rig.firmwareDir, 'tmp'))).toEqual([]);
+    });
+
+    it('starts the tool in its own folder with the connection the community uses', async () => {
+        await read(rig);
+        const line = (await readFile(rig.record, 'utf8')).trim();
+        expect(line).toContain('power=WithoutBattery timeout=3600000');
+        expect(line.endsWith(`cwd=${await import('node:fs/promises').then((fs) => fs.realpath(rig.toolDir))}`)).toBe(true);
+    });
+
+    it('gives the same player the same folder on every read', async () => {
+        const first = await read(rig);
+        const second = await read(rig);
+        expect(second.unitId).toBe(first.unitId);
+    });
+
+    it('installs: a check session, then the write, and the player holds the prepared image', async () => {
+        await prepared(rig);
+        const stock = await deviceSystem(rig);
+        const artifacts = await planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action: 'install' });
+        expect(artifacts).toMatchObject({ backend: 'spflash', expectCid: null });
+        expect(artifacts.checklist.join('\n')).toMatch(/restarted with the cable in twice/);
+        expect(artifacts.checklist.join('\n')).toMatch(/restarts by itself/);
+        // The scatter beside the image: ANDROID is the only partition the tool may write.
+        const scatter = await readFile(artifacts.spFlash!.scatterFile, 'utf8');
+        expect(path.dirname(artifacts.spFlash!.scatterFile)).toBe(path.dirname(artifacts.imagePath));
+        expect(scatter.match(/is_download: true/g)).toHaveLength(1);
+        expect(scatter).toMatch(new RegExp(`partition_name: ANDROID\\n  file_name: ${path.basename(artifacts.imagePath)}\\n  is_download: true`));
+
+        const phases: string[] = [];
+        // Each session is announced before it starts, so a caller can say which restart of the player it is waiting for.
+        const announced: string[] = [];
+        const outcome = await executeWrite(nodePlatform, artifacts, (p) => { if (p && phases.at(-1) !== p.phase) phases.push(p.phase); }, (session) => { announced.push(`${session} after ${phases.length} phases`); });
+        expect(announced).toEqual(['check after 0 phases', expect.stringMatching(/^write after [1-9]\d* phases$/)]);
+        expect(outcome).toMatchObject({ code: 0, emmcCid: null, adoption: 'none', wroteData: true, verification: { ok: true, head: 'match', tail: 'match' } });
+        expect(await deviceSystem(rig)).not.toBe(stock);
+        expect(await deviceSystem(rig)).toBe(await sha256File(artifacts.imagePath));
+        expect((await sessions(rig)).slice(1)).toEqual([
+            `scatter=${SP_SCATTER_FILE} roms=auto download=0 reads=4`,
+            `scatter=${SP_SCATTER_FILE} roms=auto download=1 reads=2`,
+        ]);
+        expect(phases.filter((p) => p === 'waiting')).toHaveLength(2);
+        expect(phases.indexOf('write')).toBeGreaterThan(phases.indexOf('read'));
+        expect((await readdir(path.join(path.dirname(path.dirname(artifacts.imagePath)), DEVICE_DIR))).filter((f) => f.startsWith('check-'))).toEqual([]);
+    });
+
+    it('recognises the player after the install, upgrades it, and restores its original', async () => {
+        await prepared(rig);
+        const stock = await deviceSystem(rig);
+        const unit = await currentUnit(nodePlatform, rig.firmwareDir);
+        expect((await write(rig)).verification.ok).toBe(true);
+
+        const again = await read(rig);
+        expect(again).toMatchObject({ state: 'studiopocket', unitId: unit, backend: 'spflash' });
+
+        // An upgrade: a newer APK signed with the same key goes over the installed one, through the same two sessions.
+        const newer = path.join(dir, 'StudioPocket newer.apk');
+        await writeFile(newer, fixture('signed-jarsigner.apk'));
+        const upgrade = await prepareUpgradeFromDevice(nodePlatform, { firmwareDir: rig.firmwareDir, apk: newer }, prepCb());
+        expect(upgrade.verification.ok).toBe(true);
+        expect((await write(rig, 'upgrade')).verification.ok).toBe(true);
+        expect(await deviceSystem(rig)).toBe(upgrade.output.sha256);
+        expect(await read(rig)).toMatchObject({ state: 'studiopocket', unitId: unit, installedApkSha256: await sha256File(newer) });
+
+        const restored = await write(rig, 'restore');
+        expect(restored.verification.ok).toBe(true);
+        expect(await deviceSystem(rig)).toBe(stock);
+        expect(await loadDeviceReadReport(nodePlatform, rig.firmwareDir)).not.toBeNull();
+    });
+
+    it('reads the whole image back when asked', async () => {
+        await prepared(rig);
+        const outcome = await executeWrite(nodePlatform, await planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action: 'install', verify: 'full' }));
+        expect(outcome.verification).toMatchObject({ ok: true, full: 'match' });
+        expect((await sessions(rig)).at(-1)).toBe(`scatter=${SP_SCATTER_FILE} roms=auto download=1 reads=3`);
+    });
+
+    describe('a tool whose read addresses are shifted', () => {
+        const SHIFT = 0x80000;
+
+        it('measures the shift, proves it at the start of the user area, and writes', async () => {
+            connect(rig, { FAKE_SP_SHIFT: String(SHIFT) });
+            const cb = readCb();
+            const report = await read(rig, cb);
+            expect(report.layout).toMatchObject({ addressSpace: 'spflash-user', addressShift: SHIFT });
+            expect(report.layout.android.start).toBe(ANDROID_PHYS + SHIFT);
+            expect(cb.lines.some((l) => l.includes(`0x${SHIFT.toString(16)} bytes after the partition table’s addresses`))).toBe(true);
+            if (report.state === 'stock') expect(report.stockSha256).toBe(await sha256File(rig.systemImage));
+
+            await prepareInstallFromDevice(nodePlatform, { firmwareDir: rig.firmwareDir, apk: rig.apk }, prepCb());
+            const artifacts = await planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action: 'install' });
+            expect(artifacts.spFlash).toMatchObject({ addressShift: SHIFT });
+            expect(artifacts.spFlash!.check!.xml).toContain(`start-address="0x${SHIFT.toString(16).toUpperCase().padStart(16, '0')}"`);
+            const outcome = await executeWrite(nodePlatform, artifacts);
+            expect(outcome.verification).toMatchObject({ ok: true });
+            expect(await deviceSystem(rig)).toBe(await sha256File(artifacts.imagePath));
+        });
+
+        it('writes nothing when the start of the user area is not where the shift says', async () => {
+            const bare = await buildRig(path.join(dir, 'bare'), { tableSector: false });
+            connect(bare, { FAKE_SP_SHIFT: String(SHIFT) });
+            await prepared(bare);
+            const before = await deviceSystem(bare);
+            await expect(write(bare)).rejects.toThrow(/start of the player’s storage was not found at that same distance.*nothing was written/s);
+            expect(await deviceSystem(bare)).toBe(before);
+            expect((await sessions(bare)).filter((l) => l.includes('download=1'))).toEqual([]);
+        });
+
+        it('does not let the check be skipped', async () => {
+            connect(rig, { FAKE_SP_SHIFT: String(SHIFT) });
+            await prepared(rig);
+            await expect(planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action: 'install', skipPlayerCheck: true })).rejects.toThrow(/cannot be left out/);
+        });
+
+        it('refuses a player whose system partition is not within reach of the table’s address', async () => {
+            // The storage starts later in the file, so the system partition lies before the table's address.
+            connect(rig, { FAKE_SP_USER_START: String(USER_START + 0x100000) });
+            await expect(read(rig)).rejects.toThrow(/system partition was not found between 0x100000 and 0x500000/);
+        });
+    });
+
+    it('writes nothing to a player that carries other software', async () => {
+        await prepared(rig);
+        const other = await buildRig(path.join(dir, 'other'), { build: '1700000999' });
+        const before = await deviceSystem(other);
+        connect(rig, { FAKE_SP_DEVICE: other.device });
+        await expect(write(rig)).rejects.toThrow(WrongPlayerError);
+        expect(await deviceSystem(other)).toBe(before);
+        expect((await sessions(rig)).filter((l) => l.includes('download=1'))).toEqual([]);
+    });
+
+    it('writes nothing when the check session cannot reach the player', async () => {
+        await prepared(rig);
+        const before = await deviceSystem(rig);
+        connect(rig, { FAKE_SP_FAIL: 'connect' });
+        await expect(write(rig)).rejects.toThrow(UnconfirmedPlayerError);
+        expect(await deviceSystem(rig)).toBe(before);
+    });
+
+    it('can leave the check out when told to: one session', async () => {
+        await prepared(rig);
+        const artifacts = await planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action: 'install', skipPlayerCheck: true });
+        expect(artifacts.spFlash!.check).toBeNull();
+        expect(artifacts.checklist.join('\n')).toMatch(/check of the connected player was switched off/);
+        expect((await executeWrite(nodePlatform, artifacts)).verification.ok).toBe(true);
+        expect((await sessions(rig)).slice(1)).toEqual([`scatter=${SP_SCATTER_FILE} roms=auto download=1 reads=2`]);
+    });
+
+    describe('a tool that will not take a session the way it is first offered', () => {
+        it('falls back to the tool’s own search for images, then to no scatter, without involving the player', async () => {
+            connect(rig, { FAKE_SP_REFUSE: 'rom-list' });
+            const cb = readCb();
+            expect((await read(rig, cb)).state).toBe('stock');
+            expect(await sessions(rig)).toEqual([`scatter=${SP_SCATTER_FILE} roms=list download=0 reads=1`, `scatter=${SP_SCATTER_FILE} roms=auto download=0 reads=1`]);
+            expect(cb.lines.some((l) => /stopped before it looked for the player.*trying again with the partition table loaded/.test(l))).toBe(true);
+
+            await rm(rig.record);
+            connect(rig, { FAKE_SP_REFUSE: 'rom-list,autoload-missing' });
+            expect((await read(rig)).state).toBe('stock');
+            expect(await sessions(rig)).toEqual([`scatter=${SP_SCATTER_FILE} roms=list download=0 reads=1`, `scatter=${SP_SCATTER_FILE} roms=auto download=0 reads=1`, 'scatter=- roms=auto download=0 reads=1']);
+        });
+
+        it('says so when no shape is accepted', async () => {
+            connect(rig, { FAKE_SP_REFUSE: 'rom-list,autoload-missing,no-scatter' });
+            await expect(read(rig)).rejects.toThrow(/could not read the player \(SP Flash Tool exit -2\)/);
+            expect(await sessions(rig)).toHaveLength(3);
+        });
+
+        it('does not try another shape once the tool has looked for the player', async () => {
+            connect(rig, { FAKE_SP_FAIL: 'connect' });
+            await expect(read(rig)).rejects.toThrow(/could not read the player \(SP Flash Tool exit 1\).*not seen in time/s);
+            expect(await sessions(rig)).toHaveLength(1);
+        });
+    });
+
+    describe('what a write’s ending is taken to mean', () => {
+        it('a refused partition table: nothing was written', async () => {
+            await prepared(rig);
+            const before = await deviceSystem(rig);
+            connect(rig, { FAKE_SP_PMT: 'ANDROID:0x200000:0x1800000' });
+            const outcome = await write(rig);
+            expect(outcome.verification.ok).toBe(false);
+            expect(outcome.verification.detail).toMatch(/stopped before it wrote anything.*partition table on this player is not the one this software expects/s);
+            expect(await deviceSystem(rig)).toBe(before);
+        });
+
+        it('a download that stops half-way: possibly half-written', async () => {
+            await prepared(rig);
+            connect(rig, { FAKE_SP_FAIL: 'download' });
+            const outcome = await write(rig);
+            expect(outcome.code).not.toBe(0);
+            expect(outcome.verification.ok).toBe(false);
+            expect(outcome.verification.detail).toMatch(/possibly half-written: write again, or restore/);
+        });
+
+        it('a download that succeeded but could not be read back: written, not confirmed', async () => {
+            await prepared(rig);
+            // The check session must pass, so only the write session's read-back fails.
+            const artifacts = await planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action: 'install', skipPlayerCheck: true });
+            connect(rig, { FAKE_SP_FAIL: 'readback' });
+            const outcome = await executeWrite(nodePlatform, artifacts);
+            expect(outcome.verification.ok).toBe(false);
+            expect(outcome.verification.detail).toMatch(/said the write succeeded, but the read-back that confirms it did not finish/);
+        });
+
+        it('a tool that dies after a good write and good read-backs: verified, with a note', async () => {
+            await prepared(rig);
+            const artifacts = await planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action: 'install', skipPlayerCheck: true });
+            connect(rig, { FAKE_SP_FAIL: 'after-download' });
+            const outcome = await executeWrite(nodePlatform, artifacts);
+            expect(outcome).toMatchObject({ code: 0, verification: { ok: true } });
+            expect(outcome.verification.detail).toMatch(/did not finish cleanly afterwards \(exit 3\).*restart it by hand/);
+            expect(await deviceSystem(rig)).toBe(await sha256File(artifacts.imagePath));
+        });
+
+        it('a tool that finishes but exits non-zero: its last line decides', async () => {
+            await prepared(rig);
+            const artifacts = await planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action: 'install', skipPlayerCheck: true });
+            connect(rig, { FAKE_SP_FAIL: 'exit-code' });
+            expect(await executeWrite(nodePlatform, artifacts)).toMatchObject({ code: 0, verification: { ok: true } });
+        });
+    });
+
+    it('refuses a folder whose name the tool cannot open, before anything runs', async () => {
+        const odd = { ...rig, firmwareDir: path.join(dir, 'Zoë', 'firmware') };
+        await expect(read(odd)).rejects.toThrow(/letters outside plain English/);
+        await expect(read(odd)).rejects.toThrow(InstallerError);
+        expect(await sessions(rig)).toEqual([]);
+    });
+
+    it('never mixes the two tools’ addresses', async () => {
+        await prepared(rig);
+        const unit = (await currentUnit(nodePlatform, rig.firmwareDir))!;
+        const layoutFile = path.join(rig.firmwareDir, 'units', unit, DEVICE_DIR, 'device-identity.json');
+        const report = JSON.parse(await readFile(layoutFile, 'utf8'));
+        delete report.layout.addressSpace;
+        await writeFile(layoutFile, JSON.stringify(report));
+        await expect(planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action: 'install' })).rejects.toThrow(/belongs to the other flashing tool/);
+    });
+});
+
+describe.skipIf(!python || process.platform === 'win32')('the SP Flash Tool runner', () => {
+    let dir: string;
+    let toolDir: string;
+    let device: string;
+    const plan = (id: string, file: string) => {
+        const session = { chip: 'MT6582', daFile: path.join(toolDir, SP_FLASH_DA), reads: [{ start: 0, length: 0x1000, file }] };
+        return { id, dir: path.join(dir, 'plans'), xml: spFlashXml(session), session };
+    };
+    beforeEach(async () => {
+        dir = await mkdtemp(path.join(os.tmpdir(), 'sp-runner-'));
+        toolDir = path.join(dir, 'tool');
+        await mkdir(toolDir);
+        await copyFile(fakeTool, path.join(toolDir, SP_FLASH_EXE));
+        await chmod(path.join(toolDir, SP_FLASH_EXE), 0o755);
+        await writeFile(path.join(toolDir, SP_FLASH_DA), 'x');
+        await writeFile(path.join(toolDir, SP_FLASH_SCHEMA), 'x');
+        device = path.join(dir, 'emmc.bin');
+        await writeFile(device, Buffer.alloc(0x2000, 0x5a));
+        for (const key of ENV_KEYS) delete process.env[key];
+        Object.assign(process.env, { [SPFLASH_DIR_ENV]: toolDir, FAKE_SP_DEVICE: device });
+    });
+    afterEach(async () => {
+        for (const key of ENV_KEYS) delete process.env[key];
+        await rm(dir, { recursive: true, force: true });
+    });
+
+    it('finds the tool only in the folder it is told, and only when the folder is whole', async () => {
+        expect(await findSpFlash({})).toMatchObject({ ok: false, reason: 'not-set' });
+        expect(await findSpFlash({ [SPFLASH_DIR_ENV]: toolDir })).toMatchObject({ ok: true, toolDir, daFile: path.join(toolDir, SP_FLASH_DA) });
+        await rm(path.join(toolDir, SP_FLASH_SCHEMA));
+        const found = await findSpFlash({ [SPFLASH_DIR_ENV]: toolDir });
+        expect(found).toMatchObject({ ok: false, reason: 'incomplete' });
+        expect(found.detail).toContain(`${SP_FLASH_SCHEMA} missing`);
+    });
+
+    it('runs a session, passes every line on and reports what it saw', async () => {
+        const out = path.join(dir, 'out.bin');
+        const lines: string[] = [];
+        const result = await runSpFlash(plan('one', out), (l) => lines.push(l));
+        expect(result).toMatchObject({ code: 0, spFlash: { reachedDevice: true, wroteData: false, downloadSucceeded: false } });
+        expect((await stat(out)).size).toBe(0x1000);
+        expect(lines.at(-1)).toContain('All command exec done!');
+        expect(await readFile(path.join(dir, 'plans', 'one.xml'), 'utf8')).toContain('<flashtool-config');
+    });
+
+    it('ends a tool that keeps running after its last line, and still counts the session', async () => {
+        process.env.FAKE_SP_LINGER = '30';
+        const started = Date.now();
+        const result = await runSpFlash(plan('linger', path.join(dir, 'out.bin')), () => undefined, { graceMs: 200 });
+        expect(result.code).toBe(0);
+        expect(Date.now() - started).toBeLessThan(10_000);
+    });
+
+    it('reports the tool’s own exit code for a session that did not finish', async () => {
+        process.env.FAKE_SP_FAIL = 'connect';
+        const result = await runSpFlash(plan('fail', path.join(dir, 'out.bin')), () => undefined);
+        expect(result).toMatchObject({ code: 1, spFlash: { reachedDevice: true, wroteData: false } });
+        process.env.FAKE_SP_FAIL = '';
+        process.env.FAKE_SP_REFUSE = 'no-scatter';
+        expect(await runSpFlash(plan('refused', path.join(dir, 'out.bin')), () => undefined)).toMatchObject({ code: -2, spFlash: { reachedDevice: false } });
+    });
+
+    it('falls back to the tool’s own log when nothing reached the pipes', async () => {
+        const logs = path.join(dir, 'SP_FT_Logs');
+        Object.assign(process.env, { FAKE_SP_SILENT: '1', FAKE_SP_LOG_DIR: logs, [SPFLASH_LOG_DIR_ENV]: logs });
+        const lines: string[] = [];
+        const result = await runSpFlash(plan('silent', path.join(dir, 'out.bin')), (l) => lines.push(l));
+        expect(result).toMatchObject({ code: 0, spFlash: { reachedDevice: true } });
+        expect(lines.some((l) => l.includes('All command exec done!'))).toBe(true);
+    });
+
+    it('says nothing about how far a session got when it saw no output at all', async () => {
+        process.env.FAKE_SP_SILENT = '1';
+        const result = await runSpFlash(plan('mute', path.join(dir, 'out.bin')), () => undefined);
+        expect(result.code).toBe(1);
+        expect(result.spFlash).toBeUndefined();
+    });
+
+    it('answers -1 when the tool cannot be started', async () => {
+        await rm(path.join(toolDir, SP_FLASH_EXE));
+        const lines: string[] = [];
+        expect((await runSpFlash(plan('none', path.join(dir, 'out.bin')), (l) => lines.push(l))).code).toBe(-1);
+        expect(lines[0]).toMatch(/not a usable SP Flash Tool v5 folder/);
+    });
+});

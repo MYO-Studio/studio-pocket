@@ -45,6 +45,59 @@ export function windowForManifest(manifest: FirmwareManifest): ReadWindow {
     return { start, length: cacheLinear - start };
 }
 
+/**
+ * The window a first read through SP Flash Tool covers, in that tool's addressing: from the
+ * table's ANDROID start (the scatter's physical_start_addr), over the partition, plus the
+ * manifest's linear offset and one MiB. If the tool's addresses are what its scatter says, the
+ * filesystem starts at the first byte of the window. The extra room is there because nobody has
+ * measured that on a Y2 yet: mtkclient's addresses for the same bytes are higher by the size of
+ * the boot regions, and if this tool's turn out to be too, the partition and the start of the
+ * next one are still inside the window. Never more than the offset, which is the most the boot
+ * regions can take.
+ */
+export function spFlashWindowForManifest(manifest: FirmwareManifest): ReadWindow {
+    const android = targetPartition(manifest);
+    const offset = Number.parseInt(manifest.linearAddressOffset, 16);
+    return { start: Number.parseInt(android.physicalStart, 16), length: Number.parseInt(android.size, 16) + offset + 0x100000 };
+}
+
+/** Which tool's addresses a layout is in. Layouts written before SP Flash Tool support carry none: mtkclient's. */
+export type AddressSpace = 'mtkclient-linear' | 'spflash-user';
+
+export const addressSpaceOf = (layout: Pick<DeviceLayout, 'addressSpace'>): AddressSpace => layout.addressSpace ?? 'mtkclient-linear';
+
+/**
+ * Why a layout measured through SP Flash Tool cannot be written through it (empty when it can).
+ * The tool writes ANDROID where the player's partition table says, so the read must have found
+ * a filesystem that fills the partition, with the next partition right behind it, at the
+ * table's address or a plausible shift after it (see DeviceLayout.addressShift).
+ */
+export function spFlashLayoutProblems(layout: DeviceLayout, manifest: FirmwareManifest): string[] {
+    const android = targetPartition(manifest);
+    const start = Number.parseInt(android.physicalStart, 16);
+    const size = Number.parseInt(android.size, 16);
+    const most = Number.parseInt(manifest.linearAddressOffset, 16);
+    const toHex = (n: number) => `0x${n.toString(16)}`;
+    const problems: string[] = [];
+    if (addressSpaceOf(layout) !== 'spflash-user') problems.push('the layout was not measured through SP Flash Tool');
+    const shift = layout.android.start - start;
+    if (shift < 0 || shift > most || shift % 512 !== 0) problems.push(`the system partition was found at ${toHex(layout.android.start)}, the partition table puts it at ${toHex(start)}`);
+    else if ((layout.addressShift ?? 0) !== shift) problems.push(`the layout records an address shift of ${toHex(layout.addressShift ?? 0)}, its addresses say ${toHex(shift)}`);
+    if (layout.android.size !== size) problems.push(`the system filesystem is ${toHex(layout.android.size)} bytes, the partition is ${toHex(size)}`);
+    if (!layout.endMarker) problems.push('the partition after the system partition was not found where it should start');
+    return problems;
+}
+
+/**
+ * Whether a sector is a DOS partition table (55 AA in its last two bytes). The first sector of
+ * the Y2's user area is one (the scatter's MBR partition, at physical address 0), which makes it
+ * a second landmark: a read through SP Flash Tool that found the system partition `shift` bytes
+ * after the table's address must also find this sector at address `shift`.
+ */
+export function isPartitionTableSector(sector: Uint8Array): boolean {
+    return sector.length >= 512 && sector[510] === 0x55 && sector[511] === 0xaa;
+}
+
 export interface SystemFsHit {
     /** Offset of the filesystem inside the scanned file. */
     offset: number;
@@ -54,16 +107,21 @@ export interface SystemFsHit {
 export interface ScanOptions {
     align?: number;
     maxScan?: number;
+    /**
+     * Only a filesystem of exactly this many bytes counts. Used when the window starts at the
+     * table's own address (SP Flash Tool reads), where a smaller ext4 partition could come first.
+     */
+    fsBytes?: number;
 }
 
-/** First ext4 superblock at `align` boundaries within the first `maxScan` bytes of `file`. */
+/** First ext4 superblock at `align` boundaries within the first `maxScan` bytes of `file` (of `fsBytes` bytes, when given). */
 export async function findSystemFs(p: FirmwarePlatform, file: string, options: ScanOptions = {}): Promise<SystemFsHit | null> {
     const align = options.align ?? DEFAULT_SCAN_ALIGN;
     const size = (await p.stat(file)).size;
     const limit = Math.min(size, options.maxScan ?? DEFAULT_MAX_SCAN);
     for (let offset = 0; offset + SUPERBLOCK_PROBE_BYTES <= limit; offset += align) {
         const superblock = parseSuperblock(await p.readBytes(file, offset, SUPERBLOCK_PROBE_BYTES));
-        if (superblock) return { offset, superblock };
+        if (superblock && (options.fsBytes === undefined || superblock.fsBytes === options.fsBytes)) return { offset, superblock };
     }
     return null;
 }
@@ -71,6 +129,20 @@ export async function findSystemFs(p: FirmwarePlatform, file: string, options: S
 export interface DeviceLayout {
     measured: string;
     method: string;
+    /**
+     * Which tool's addresses `start`, `end` and `windowStart` are in. Absent in layouts measured
+     * before SP Flash Tool support: mtkclient's. A layout is only ever used with the tool it was
+     * measured through (the same bytes have different addresses in the other one).
+     */
+    addressSpace?: AddressSpace;
+    /**
+     * SP Flash Tool layouts only: how many bytes after the partition table's address the system
+     * partition was found. 0 when the tool's read addresses are the table's own; the size of the
+     * boot regions when the tool counts those in (as mtkclient does). Every read-back of this
+     * player adds it. A write is only allowed with a shift other than 0 after the check session
+     * found the start of the user area (its partition-table sector) at that same shift.
+     */
+    addressShift?: number;
     windowStart: number;
     android: {
         start: number;

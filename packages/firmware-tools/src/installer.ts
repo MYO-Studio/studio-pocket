@@ -9,14 +9,20 @@ import { DRAM_CONFIG_LINE, ensureDownloadAgent, PRELOADER_DETECTED_LINE, Preload
 import { debugfsQuery, e2fsck } from './e2fs.js';
 import { InstallerError } from './errors.js';
 import { buildFlashPlan, checkCompatibility, type FlashPlan } from './flashplan.js';
-import { measureLayout, windowForManifest, writeLayout, type DeviceLayout } from './layout.js';
+import { parseSuperblock } from './ext4.js';
+import { addressSpaceOf, isPartitionTableSector, LayoutError, measureLayout, spFlashLayoutProblems, spFlashWindowForManifest, windowForManifest, writeLayout, type DeviceLayout, type ReadWindow } from './layout.js';
 import { targetPartition, type FirmwareManifest } from './manifest.js';
 import { cidTail, HEAD_TAIL_BYTES, parseEmmcCid, parseMtkLine, readWindowPlan, UNCHECKED_TOOL_LINE, writePlan, type MtkProgress } from './mtk.js';
 import { patchSystemImage, quoteHostPath, TARGET_APK } from './patch.js';
-import type { FirmwarePlatform, MtkPlan, RunResult } from './platform.js';
+import type { FirmwarePlatform, MtkPlan, RunResult, SpFlashPlan } from './platform.js';
 import { parseScatter } from './scatter.js';
+import {
+    anchorMatches, androidOnlyScatter, contentUnitId, isContentUnit, lastSpFlashError, locateAnchor, parseSpFlashLine, sameAnchor, SP_FLASH_EXE,
+    SP_READ_UNIT, SP_SCATTER_FILE, SP_STARTUP_EXIT_CODES, SpFlashError, spFlashXml, spReadProgress, stockScatter,
+    type ContentAnchor, type FlashBackend, type SpReadItem, type SpSession,
+} from './spflash.js';
 import { prepareStock, StockError } from './stock.js';
-import { adoptLegacyUnit, currentUnit, isCid, LEGACY_UNIT, migrateFlatLayout, packageDir, readUnit, removeTree, resolveUnit, setCurrentUnit, TMP_DIR, unitDir, writeUnit } from './units.js';
+import { adoptLegacyUnit, currentUnit, isCid, isUnitId, LEGACY_UNIT, migrateFlatLayout, packageDir, readUnit, removeTree, resolveUnit, setCurrentUnit, TMP_DIR, unitDir, writeUnit } from './units.js';
 import { verifyPatchedImage, type VerifyReport } from './verify.js';
 
 /**
@@ -24,7 +30,9 @@ import { verifyPatchedImage, type VerifyReport } from './verify.js';
  *
  * Device-sourced flow (the product path since 2026-10-19; no ROM download), one folder per
  * player under units/<eMMC CID>/ (see ./units.ts); every function takes an optional unitId and
- * otherwise works on the player read last:
+ * otherwise works on the player read last. The steps below are the mtkclient path; on Windows
+ * the same steps can run through the person's own SP Flash Tool instead (backend 'spflash',
+ * the functions under "SP Flash Tool sessions" below and ./spflash.ts say what differs):
  *   readDeviceSystem          read a window of the player's eMMC over mtkclient → measure where
  *                             the system partition is (two markers) → keep it as this unit's
  *                             restore image → identify the build and the stock launcher → fsck
@@ -59,7 +67,13 @@ export const SCATTER_FILE = 'MT6582_Android_scatter.txt';
 export const REPORT_FILE = 'build-report.json';
 export const RECORD_FILE = 'install-record.json';
 export const DOWNLOAD_AGENT = 'MTK_AllInOne_DA.bin';
-export const FLASH_TOOL_EXE = 'flash_tool.exe';
+export const FLASH_TOOL_EXE = SP_FLASH_EXE;
+/** SP Flash Tool sessions: the three small read-backs of the check that precedes a write. */
+export const CHECK_SUPERBLOCK_FILE = 'check-superblock.bin';
+export const CHECK_END_FILE = 'check-end.bin';
+export const CHECK_ANCHOR_FILE = 'check-anchor.bin';
+/** The check session's fourth read-back: the first sector of the user area as the read placed it (the partition-table landmark). */
+export const CHECK_TABLE_FILE = 'check-table.bin';
 /** How many mtkclient log lines a report keeps. */
 export const MTK_LOG_KEEP = 200;
 
@@ -195,7 +209,7 @@ async function loaderUnit(p: FirmwarePlatform, firmwareDir: string, unitId?: str
     if (unitId !== undefined) return resolveUnit(p, firmwareDir, unitId);
     // An unreadable current-unit counts as "no player read yet" rather than an error.
     const current = await currentUnit(p, firmwareDir);
-    return current && (isCid(current) || current === LEGACY_UNIT) ? current : null;
+    return current && isUnitId(current) ? current : null;
 }
 
 async function loadPrepareReportFile(p: FirmwarePlatform, file: string, stockImage: string): Promise<PrepareReport | null> {
@@ -257,15 +271,19 @@ export interface DeviceReadInputs {
     manifests: FirmwareManifest[];
     /** Tests only: the download agent's pin (a local server and a stand-in file). */
     daPin?: DownloadAgentPin;
+    /** The tool the player is read through; default mtkclient. 'spflash' is the person's own SP Flash Tool (Windows). */
+    backend?: FlashBackend;
 }
 
 export interface DeviceReadReport {
     readAt: string;
     state: 'stock';
-    /** The folder under units/: the eMMC CID, or 'legacy' for a read migrated from the flat layout. */
+    /** The folder under units/: the eMMC CID, `sp-…` for a read through SP Flash Tool, or 'legacy' for a read migrated from the flat layout. */
     unitId: string;
-    /** The eMMC CID the session printed; null in reports migrated from the flat layout. */
+    /** The eMMC CID the session printed; null in reports migrated from the flat layout and in reads through SP Flash Tool. */
     emmcCid: string | null;
+    /** The tool the read went through; absent in reports from before SP Flash Tool support (mtkclient). */
+    backend?: FlashBackend;
     layout: DeviceLayout;
     identity: DeviceIdentity;
     /** This unit's own system partition exactly as read (only checked, never repaired), kept for restore. */
@@ -283,6 +301,7 @@ export interface UpgradeReadReport {
     state: 'studiopocket';
     unitId: string;
     emmcCid: string | null;
+    backend?: FlashBackend;
     layout: DeviceLayout;
     identity: DeviceIdentity;
     /** The installed system image as read, under the unit's upgrade/. */
@@ -295,6 +314,11 @@ export interface UpgradeReadReport {
 }
 
 export type AnyDeviceReadReport = DeviceReadReport | UpgradeReadReport;
+
+/** The same class the mtkclient path throws: the desktop already knows how to show it. */
+const asInstallerError = (e: unknown): never => {
+    throw e instanceof SpFlashError ? new InstallerError(e.message) : e;
+};
 
 function lastErrorLine(lines: string[]): string {
     for (let i = lines.length - 1; i >= 0; i--) {
@@ -366,19 +390,25 @@ async function runPlan(p: FirmwarePlatform, plan: MtkPlan, onLine?: (progress: M
  */
 export async function readDeviceSystem(p: FirmwarePlatform, inputs: DeviceReadInputs, cb: DeviceReadCallbacks): Promise<AnyDeviceReadReport> {
     const { firmwareDir, manifests } = inputs;
+    const backend = inputs.backend ?? 'mtkclient';
     if (!manifests.length) throw new InstallerError('no firmware manifests to identify the player against');
-    const windows = manifests.map(windowForManifest);
+    const windows = manifests.map(backend === 'spflash' ? spFlashWindowForManifest : windowForManifest);
     const window = windows[0]!;
     if (windows.some((w) => w.start !== window.start || w.length !== window.length)) {
         throw new InstallerError('the firmware manifests disagree about the read window');
     }
+    if (backend === 'spflash' && new Set(manifests.map((m) => `${m.platform.soc} ${targetPartition(m).physicalStart} ${targetPartition(m).size} ${m.linearAddressOffset}`.toLowerCase())).size !== 1) {
+        throw new InstallerError('the firmware manifests disagree about the chip or the system partition');
+    }
     await migrateFlatLayout(p, firmwareDir);
     await removeStaleReads(p, firmwareDir);
-    const mtkFiles = await sessionFiles(p, firmwareDir, cb.log, inputs.daPin);
+    const source: ReadSource = backend === 'spflash'
+        ? { backend, tool: await requireSpFlash(p), manifest: manifests[0]! }
+        : { backend, mtkFiles: await sessionFiles(p, firmwareDir, cb.log, inputs.daPin) };
     const tmp = p.join(firmwareDir, TMP_DIR, `read-${p.uniqueId()}`);
     await p.mkdirp(tmp);
     try {
-        return await readIntoUnit(p, firmwareDir, manifests, window, tmp, mtkFiles, cb);
+        return await readIntoUnit(p, firmwareDir, manifests, window, tmp, source, cb);
     } finally {
         await removeTree(p, tmp).catch(() => undefined);
     }
@@ -400,22 +430,64 @@ async function sessionFiles(p: FirmwarePlatform, firmwareDir: string, log: (line
     return { daFile, ...(preloaderFile ? { preloaderFile } : {}) };
 }
 
-async function readIntoUnit(p: FirmwarePlatform, firmwareDir: string, manifests: FirmwareManifest[], window: { start: number; length: number }, tmp: string, mtkFiles: Pick<MtkPlan, 'daFile' | 'preloaderFile'>, cb: DeviceReadCallbacks): Promise<AnyDeviceReadReport> {
+/** What a read goes through: mtkclient with its session files, or the person's SP Flash Tool. */
+type ReadSource =
+    | { backend: 'mtkclient'; mtkFiles: Pick<MtkPlan, 'daFile' | 'preloaderFile'> }
+    | { backend: 'spflash'; tool: SpFlashTool; manifest: FirmwareManifest };
+
+async function readIntoUnit(p: FirmwarePlatform, firmwareDir: string, manifests: FirmwareManifest[], window: ReadWindow, tmp: string, source: ReadSource, cb: DeviceReadCallbacks): Promise<AnyDeviceReadReport> {
     const tmpWindow = p.join(tmp, WINDOW_IMAGE);
+    const backend = source.backend;
     cb.stage('read');
-    cb.log(`reading 0x${window.length.toString(16)} bytes from 0x${window.start.toString(16)} (the scatter's ANDROID address minus the boot-region offset, up to its CACHE address)`);
-    const { result, lines, emmcCid } = await runPlan(p, { id: 'read-window', dir: tmp, lines: readWindowPlan(window.start, window.length, relativeToDeviceDir(WINDOW_IMAGE)), ...mtkFiles }, (progress, line) => {
+    const onLine = (progress: MtkProgress | null, line: string) => {
         if (progress?.phase === 'read' && progress.percent !== null) cb.progress('Reading the player', progress.percent, 100);
         cb.mtk?.(progress, line);
-    });
-    const windowStat = await p.stat(tmpWindow);
-    if (result.code !== 0 || !windowStat.exists || windowStat.size < window.length) {
-        throw new InstallerError(`could not read the player (mtkclient exit ${result.code}): ${lastErrorLine(lines)}`);
+    };
+    let lines: string[];
+    let emmcCid: string | null = null;
+    if (source.backend === 'spflash') {
+        cb.log(`reading 0x${window.length.toString(16)} bytes from 0x${window.start.toString(16)} through SP Flash Tool (the partition table's ANDROID address, the partition, and some room after it)`);
+        const session = await runSpRead(p, source.tool, source.manifest, tmp, [{ start: window.start, length: window.length, file: tmpWindow }], onLine, cb.log);
+        lines = session.lines;
+        const windowStat = await p.stat(tmpWindow);
+        if (!session.completed || !windowStat.exists || windowStat.size < window.length) {
+            throw new InstallerError(`could not read the player (SP Flash Tool exit ${session.result.code}): ${lastSpFlashError(lines)}`);
+        }
+    } else {
+        cb.log(`reading 0x${window.length.toString(16)} bytes from 0x${window.start.toString(16)} (the scatter's ANDROID address minus the boot-region offset, up to its CACHE address)`);
+        const run = await runPlan(p, { id: 'read-window', dir: tmp, lines: readWindowPlan(window.start, window.length, relativeToDeviceDir(WINDOW_IMAGE)), ...source.mtkFiles }, onLine);
+        lines = run.lines;
+        emmcCid = run.emmcCid;
+        const windowStat = await p.stat(tmpWindow);
+        if (run.result.code !== 0 || !windowStat.exists || windowStat.size < window.length) {
+            throw new InstallerError(`could not read the player (mtkclient exit ${run.result.code}): ${lastErrorLine(lines)}`);
+        }
+        if (!emmcCid) throw new InstallerError('could not identify the player (no eMMC id in the session); try again');
     }
-    if (!emmcCid) throw new InstallerError('could not identify the player (no eMMC id in the session); try again');
 
     cb.stage('measure');
-    const layout = await measureLayout(p, tmpWindow, window.start);
+    let layout: DeviceLayout;
+    if (source.backend === 'spflash') {
+        // The window starts at the table's own address, so only a filesystem of the partition's size
+        // counts, and only as far in as the room the window leaves for a shift.
+        const table = targetPartition(source.manifest);
+        const tableStart = Number.parseInt(table.physicalStart, 16);
+        const most = Number.parseInt(source.manifest.linearAddressOffset, 16);
+        try {
+            layout = await measureLayout(p, tmpWindow, window.start, { fsBytes: Number.parseInt(table.size, 16), maxScan: most + 0x100000 });
+        } catch (e) {
+            if (!(e instanceof LayoutError)) throw e;
+            throw new InstallerError(`SP Flash Tool read the player, but the system partition was not found between 0x${tableStart.toString(16)} and 0x${(tableStart + most).toString(16)}, where the partition table and SP Flash Tool's addressing put it. Nothing was changed; please report this.`);
+        }
+        layout.addressSpace = 'spflash-user';
+        layout.addressShift = layout.android.start - tableStart;
+        layout.method = 'read-only SP Flash Tool read-back (region EMMC_USER); addresses are the tool\'s read-back addresses: the scatter\'s physical_start_addr plus addressShift; end marker = next partition superblock';
+        cb.log(layout.addressShift === 0
+            ? 'SP Flash Tool reads this player at the partition table’s own addresses'
+            : `SP Flash Tool reads this player 0x${layout.addressShift.toString(16)} bytes after the partition table’s addresses (it counts the boot areas in front of the user area); a write is only allowed once the start of the user area is found at that same distance`);
+    } else {
+        layout = await measureLayout(p, tmpWindow, window.start);
+    }
     cb.log(`system partition at ${layout.hex.androidStart} + ${layout.hex.androidSize} (ends ${layout.hex.androidEnd}); end marker ${layout.endMarker ? `present (${layout.endMarker.size} B partition follows)` : 'MISSING'}`);
     if (!layout.trustedForWrite) {
         throw new InstallerError(`the partition after the system filesystem does not start where it should (${layout.hex.androidEnd}); this layout cannot be written safely`);
@@ -439,6 +511,19 @@ async function readIntoUnit(p: FirmwarePlatform, firmwareDir: string, manifests:
     }
     if (installed) cb.log(`Studio Pocket is installed (${installed.sha256.slice(0, 16)}…): this read is the source of an upgrade; the kept original is not touched`);
 
+    // SP Flash Tool writes by the player's partition table, so a read through it is only kept when
+    // the system partition fills the table's partition; and since the tool reports no eMMC id, the
+    // player is filed by what its software is (the content anchor, ./spflash.ts).
+    let anchor: ContentAnchor | undefined;
+    if (backend === 'spflash') {
+        const problems = spFlashLayoutProblems(layout, identity.manifest);
+        if (problems.length) {
+            await p.remove(readImage).catch(() => undefined);
+            throw new InstallerError(`this player cannot be set up through SP Flash Tool: ${problems.join('; ')}. Nothing was changed; please report these numbers.`);
+        }
+        anchor = await locateAnchor(p, readImage).catch(asInstallerError);
+    }
+
     // Check only: the kept copy stays exactly what was read. The prepared copy is repaired (patch.ts).
     cb.stage('fsck');
     const fsck = await e2fsck(p, readImage, 'check');
@@ -450,7 +535,7 @@ async function readIntoUnit(p: FirmwarePlatform, firmwareDir: string, manifests:
 
     // Only a read that is about to be kept files a unit: a refused read leaves none behind.
     // A read never adopts the legacy unit: the shared ext4 UUID is not evidence of the player.
-    const unitId = emmcCid;
+    const unitId = anchor ? await contentUnitId(p, anchor, layout.android.blocks) : emmcCid!;
     const dir = unitDir(p, firmwareDir, unitId);
     const deviceDir = p.join(dir, DEVICE_DIR);
     await p.mkdirp(deviceDir);
@@ -458,8 +543,11 @@ async function readIntoUnit(p: FirmwarePlatform, firmwareDir: string, manifests:
     await p.remove(p.join(deviceDir, WINDOW_IMAGE)).catch(() => undefined);
     await p.remove(p.join(deviceDir, READ_IMAGE)).catch(() => undefined);
     const known = await readUnit(p, firmwareDir, unitId);
-    cb.log(`player …${cidTail(emmcCid)}: ${known ? 'read before on this computer' : 'first read on this computer'}`);
-    await writeUnit(p, firmwareDir, { unitId, emmcCid, fsUuid: layout.android.uuid, firmwareVersion: identity.manifest.firmwareVersion, firstSeen: known?.firstSeen ?? readAt, lastSeen: readAt, installed: Boolean(installed) });
+    cb.log(`player …${cidTail(unitId)}: ${known ? 'read before on this computer' : 'first read on this computer'}${anchor ? ' (recognised by its software: SP Flash Tool does not report the chip’s own id)' : ''}`);
+    await writeUnit(p, firmwareDir, {
+        unitId, emmcCid, fsUuid: layout.android.uuid, firmwareVersion: identity.manifest.firmwareVersion, firstSeen: known?.firstSeen ?? readAt, lastSeen: readAt, installed: Boolean(installed),
+        backend, ...(anchor ? { anchor } : {}),
+    });
     await setCurrentUnit(p, firmwareDir, unitId);
 
     if (installed) {
@@ -467,7 +555,7 @@ async function readIntoUnit(p: FirmwarePlatform, firmwareDir: string, manifests:
         await p.mkdirp(upgradeDir);
         const image = p.join(upgradeDir, UPGRADE_IMAGE);
         await p.rename(readImage, image);
-        const report: UpgradeReadReport = { readAt, state: 'studiopocket', unitId, emmcCid, layout, identity, image, imageSha256: sha256, imageSizeBytes: sizeBytes, installedApkSha256: installed.sha256, fsckExit: fsck.code, mtkLog: keepTail(lines) };
+        const report: UpgradeReadReport = { readAt, state: 'studiopocket', unitId, emmcCid, backend, layout, identity, image, imageSha256: sha256, imageSizeBytes: sizeBytes, installedApkSha256: installed.sha256, fsckExit: fsck.code, mtkLog: keepTail(lines) };
         await p.writeText(p.join(upgradeDir, UPGRADE_REPORT_FILE), JSON.stringify(report, null, 2) + '\n');
         cb.stage('done');
         return report;
@@ -480,7 +568,7 @@ async function readIntoUnit(p: FirmwarePlatform, firmwareDir: string, manifests:
     await p.mkdirp(stockDir);
     const stockImage = p.join(stockDir, STOCK_IMAGE);
     await p.rename(readImage, stockImage);
-    const report: DeviceReadReport = { readAt, state: 'stock', unitId, emmcCid, layout, identity, stockImage, stockSha256: sha256, stockSizeBytes: sizeBytes, fsckExit: fsck.code, mtkLog: keepTail(lines) };
+    const report: DeviceReadReport = { readAt, state: 'stock', unitId, emmcCid, backend, layout, identity, stockImage, stockSha256: sha256, stockSizeBytes: sizeBytes, fsckExit: fsck.code, mtkLog: keepTail(lines) };
     await writeLayout(p, deviceDir, layout);
     await p.writeText(p.join(deviceDir, IDENTITY_FILE), JSON.stringify(report, null, 2) + '\n');
     cb.stage('done');
@@ -693,6 +781,32 @@ export interface WriteInputs {
     unitId?: string;
     /** 'edges' (default) reads the first and last MiB back; 'full' also reads the whole image back. */
     verify?: 'edges' | 'full';
+    /**
+     * Players read through SP Flash Tool only: leave out the session that checks the connected player
+     * carries this software before the write. The last resort for a player whose system partition is
+     * too damaged to be recognised; the command line offers it, the desktop never sets it.
+     */
+    skipPlayerCheck?: boolean;
+}
+
+/** SP Flash Tool writes: the two sessions and what the first one compares. */
+export interface SpFlashWrite {
+    /** The check that runs first (null when the caller chose to skip it): four small read-backs, nothing written. */
+    check: SpFlashPlan | null;
+    /** Download Only by `scatterFile`, then the read-backs that verify it. */
+    write: SpFlashPlan;
+    /** The scatter written beside the image: the player's own table with ANDROID as the only downloadable partition. */
+    scatterFile: string;
+    anchor: ContentAnchor;
+    /** The layout's addressShift: where the check expects the start of the user area. */
+    addressShift: number;
+    superblockFile: string;
+    endFile: string;
+    anchorFile: string;
+    tableFile: string;
+    /** The lengths of each session's read-backs, in order, for one progress figure per session. */
+    checkLengths: number[];
+    writeLengths: number[];
 }
 
 export interface WriteArtifacts {
@@ -703,9 +817,13 @@ export interface WriteArtifacts {
     layout: DeviceLayout;
     unitUuid: string;
     firmwareVersion: string;
+    /** The mtkclient session. For an SP Flash Tool write it has no lines: the sessions are in `spFlash`. */
     plan: MtkPlan;
+    /** The tool the write goes through; absent in artifacts from before SP Flash Tool support (mtkclient). */
+    backend?: FlashBackend;
+    spFlash?: SpFlashWrite;
     firmwareDir: string;
-    /** The unit written: an eMMC CID, or 'legacy'. */
+    /** The unit written: an eMMC CID, an SP Flash Tool content id, or 'legacy'. */
     unitId: string;
     /** The eMMC CID the session must report before anything is written; null for the legacy unit. */
     expectCid: string | null;
@@ -723,6 +841,8 @@ interface WriteSource {
     imagePath: string;
     expectedSha256: string;
     firmwareVersion: string;
+    /** The firmware the read identified; SP Flash Tool writes take the partition table from it. */
+    manifest: FirmwareManifest | null;
     /** Folder of the image relative to the unit's folder, '/'-separated, space-free. */
     folder: string;
 }
@@ -735,7 +855,7 @@ async function writeSource(p: FirmwarePlatform, inputs: WriteInputs, unitId: str
         if (!report) throw new InstallerError('no prepared upgrade found; prepare it first');
         if (report.stock.systemSha256 !== read.imageSha256) throw new InstallerError('the prepared upgrade was not made from the last read of this player; prepare it again');
         if (!report.verification.ok) throw new InstallerError('the prepared upgrade failed verification; prepare it again');
-        return { layout: read.layout, imagePath: report.output.path, expectedSha256: report.output.sha256, firmwareVersion: report.firmwareVersion, folder: `${UPGRADE_DIR}/${OUT_DIR}` };
+        return { layout: read.layout, imagePath: report.output.path, expectedSha256: report.output.sha256, firmwareVersion: report.firmwareVersion, manifest: read.identity.manifest, folder: `${UPGRADE_DIR}/${OUT_DIR}` };
     }
     const read = await loadDeviceReadReport(p, inputs.firmwareDir, unitId);
     if (!read) throw new InstallerError('the player has not been read on this computer yet; read it first');
@@ -746,7 +866,7 @@ async function writeSource(p: FirmwarePlatform, inputs: WriteInputs, unitId: str
             throw new InstallerError('the prepared image was not made from this player’s own system image; prepare it again');
         }
         if (!report.verification.ok) throw new InstallerError('the prepared image failed verification; prepare it again');
-        return { layout: read.layout, imagePath: report.output.path, expectedSha256: report.output.sha256, firmwareVersion: report.firmwareVersion, folder: OUT_DIR };
+        return { layout: read.layout, imagePath: report.output.path, expectedSha256: report.output.sha256, firmwareVersion: report.firmwareVersion, manifest: read.identity.manifest, folder: OUT_DIR };
     }
     // Restore never reads the player. If the unit's newest read was a different filesystem
     // running Studio Pocket, the kept original belongs to another unit (and its offsets may differ).
@@ -758,7 +878,7 @@ async function writeSource(p: FirmwarePlatform, inputs: WriteInputs, unitId: str
         const tail = (r: { emmcCid: string | null; layout: DeviceLayout }) => (tellApart && r.emmcCid ? cidTail(r.emmcCid) : r.layout.android.uuid.slice(0, 8));
         throw new InstallerError(`the player read last (player …${tail(upgradeRead)}) is not the one this original belongs to (player …${tail(read)}); choose that player's folder or read this one first`);
     }
-    return { layout: read.layout, imagePath: read.stockImage, expectedSha256: read.stockSha256, firmwareVersion: read.identity.manifest?.firmwareVersion ?? 'unknown', folder: STOCK_DIR };
+    return { layout: read.layout, imagePath: read.stockImage, expectedSha256: read.stockSha256, firmwareVersion: read.identity.manifest?.firmwareVersion ?? 'unknown', manifest: read.identity.manifest, folder: STOCK_DIR };
 }
 
 const WRITE_WHAT: Record<FlashAction, string> = {
@@ -783,6 +903,13 @@ export async function planWrite(p: FirmwarePlatform, inputs: WriteInputs, log: (
     const imageSizeBytes = (await p.stat(imagePath)).size;
     if (imageSizeBytes > layout.android.size) throw new InstallerError(`${p.basename(imagePath)} (${imageSizeBytes} B) is larger than the partition (${layout.android.size} B)`);
     if (!layout.trustedForWrite) throw new InstallerError('the measured layout is not trusted for a write');
+    // The unit says which tool it belongs to, and its layout must be in that tool's addresses:
+    // the same bytes sit at different addresses in the other one.
+    const backend: FlashBackend = isContentUnit(unitId) ? 'spflash' : 'mtkclient';
+    if (addressSpaceOf(layout) !== (backend === 'spflash' ? 'spflash-user' : 'mtkclient-linear')) {
+        throw new InstallerError('the measured layout belongs to the other flashing tool; read the player again');
+    }
+    if (backend === 'spflash') return planSpWrite(p, inputs, unitId, src, imageSha256, imageSizeBytes);
     const mtkFiles = await sessionFiles(p, inputs.firmwareDir, log);
 
     const base = unitDir(p, inputs.firmwareDir, unitId);
@@ -891,11 +1018,25 @@ export interface WriteOutcome {
      * legacy unit then stays as it was.
      */
     adoption: 'none' | 'done' | { error: string };
+    /**
+     * SP Flash Tool writes only: whether the tool started its download command, so whether the
+     * player's system partition may have changed. True when the runner could not tell. Absent on
+     * the mtkclient path, where the caller watches for the first write line instead.
+     */
+    wroteData?: boolean;
 }
+
+/**
+ * Which of a write's sessions is about to start. mtkclient does everything in one ('write');
+ * SP Flash Tool first checks the connected player in a session of its own ('check'), and each
+ * session waits for the player to be restarted.
+ */
+export type WriteSession = 'check' | 'write';
 
 /**
  * THE destructive step. Runs the plan from planWrite in one mtkclient session and verifies
  * the read-backs. Callers must have obtained explicit human approval before calling this.
+ * `onSession` is told before each session starts (see WriteSession).
  *
  * With an expected CID the runner first probes the mtkclient in use for its identity gate and
  * refuses one without it before handing over the plan (UncheckedToolError, sessionStarted false).
@@ -905,7 +1046,9 @@ export interface WriteOutcome {
  * true); nothing has been written then, and the caller records the refusal. After a verified write from the
  * legacy unit, the CID the session printed is adopted (units/legacy/ becomes units/<cid>/).
  */
-export async function executeWrite(p: FirmwarePlatform, a: WriteArtifacts, onMtk?: (progress: MtkProgress | null, line: string) => void): Promise<WriteOutcome> {
+export async function executeWrite(p: FirmwarePlatform, a: WriteArtifacts, onMtk?: (progress: MtkProgress | null, line: string) => void, onSession?: (session: WriteSession) => void): Promise<WriteOutcome> {
+    if (a.backend === 'spflash') return executeSpWrite(p, a, onMtk, onSession);
+    onSession?.('write');
     let run: Awaited<ReturnType<typeof runPlan>>;
     let verification: WriteVerification;
     try {
@@ -950,6 +1093,269 @@ export async function executeWrite(p: FirmwarePlatform, a: WriteArtifacts, onMtk
     // The player now runs its original: an upgrade read or prepared from what it ran before must not be offered.
     if (verification.ok && a.action === 'restore') await dropUpgradeReports(p, unitDir(p, a.firmwareDir, unitId));
     return { code: result.code, mtkLog: keepTail(lines), verification, emmcCid, adoption };
+}
+
+// ---------------------------------------------------------------------------------------------
+// SP Flash Tool sessions (Windows; ./spflash.ts says why they are shaped this way)
+// ---------------------------------------------------------------------------------------------
+
+/** The person's own SP Flash Tool, as the host found it. */
+interface SpFlashTool { toolDir: string; daFile: string }
+
+async function requireSpFlash(p: FirmwarePlatform): Promise<SpFlashTool> {
+    if (!p.spFlashAvailable || !p.runSpFlash) throw new InstallerError('SP Flash Tool cannot be used from here');
+    const found = await p.spFlashAvailable();
+    if (!found.ok || !found.toolDir || !found.daFile) throw new InstallerError(`SP Flash Tool is not ready: ${found.detail}`);
+    return { toolDir: found.toolDir, daFile: found.daFile };
+}
+
+function spPlan(id: string, dir: string, session: SpSession): SpFlashPlan {
+    try {
+        return { id, dir, xml: spFlashXml(session), session };
+    } catch (e) {
+        return asInstallerError(e);
+    }
+}
+
+interface SpRun { result: RunResult; lines: string[]; completed: boolean }
+
+/**
+ * One session. `completed` is the runner's word (code 0: it saw the tool's completion line), not
+ * a search of the lines collected here: on the desktop the lines and the result travel on
+ * different channels, and a late line must not turn a finished session into a failed one.
+ * `readLengths` are the session's read-backs in order: the tool counts each one from 0 to 100,
+ * callers get one figure for all of them.
+ */
+async function runSpSession(p: FirmwarePlatform, plan: SpFlashPlan, readLengths: number[], onLine?: (progress: MtkProgress | null, line: string) => void): Promise<SpRun> {
+    const lines: string[] = [];
+    const overall = spReadProgress(readLengths);
+    const result = await p.runSpFlash!(plan, (line) => {
+        lines.push(line);
+        const progress = parseSpFlashLine(line);
+        onLine?.(progress?.phase === 'read' ? { phase: 'read', percent: overall(line) } : progress, line);
+    });
+    return { result, lines, completed: result.code === 0 };
+}
+
+/**
+ * Whether the tool stopped at start-up, before it looked for a player: its own exit codes for
+ * "the agent, the scatter or an image did not load" and "bad instructions", unless the runner saw
+ * it get further. -1 is also the runner's "could not be started", which is told apart by the
+ * runner having seen no output.
+ */
+function stoppedAtStartup(run: SpRun): boolean {
+    if (run.completed || run.result.spFlash?.reachedDevice) return false;
+    const code = run.result.code | 0;
+    if (code === -1) return run.result.spFlash !== undefined;
+    return (SP_STARTUP_EXIT_CODES as readonly number[]).includes(code);
+}
+
+/**
+ * A session that only reads, on a player nothing has been prepared for yet (the first read).
+ *
+ * Nobody has run this tool's console mode against a Y2 from here, and its source leaves one thing
+ * open: what its closed library says when it is asked to load images that are not there. So the
+ * session is tried in up to three shapes, most like the tool's own window first, and a later one
+ * is only tried when the tool stopped at start-up, before it looked for a player (that costs a
+ * second or two and nothing of the person's):
+ *   1. the player's own scatter loaded, and an image list that loads nothing;
+ *   2. the same scatter, and the tool's own search for images (the folder holds none);
+ *   3. no scatter at all (the chip and the storage named in the configuration instead).
+ * Once the tool looks for a player its result stands, whatever it is.
+ */
+async function runSpRead(p: FirmwarePlatform, tool: SpFlashTool, manifest: FirmwareManifest, dir: string, reads: SpReadItem[], onLine: ((progress: MtkProgress | null, line: string) => void) | undefined, log: (line: string) => void): Promise<SpRun> {
+    const tableDir = p.join(dir, 'table');
+    await p.mkdirp(tableDir);
+    const scatterFile = p.join(tableDir, SP_SCATTER_FILE);
+    await p.writeText(scatterFile, stockScatter(manifest));
+    const base = { chip: manifest.platform.soc, daFile: tool.daFile, reads };
+    const shapes: Array<{ what: string; session: SpSession }> = [
+        { what: 'the partition table loaded and no images', session: { ...base, scatterFile, roms: 'none' } },
+        { what: 'the partition table loaded', session: { ...base, scatterFile } },
+        { what: 'no partition table', session: base },
+    ];
+    const lines: string[] = [];
+    let run: SpRun | null = null;
+    for (const [at, shape] of shapes.entries()) {
+        if (run) log(`SP Flash Tool stopped before it looked for the player (exit ${run.result.code}: ${lastSpFlashError(run.lines)}); trying again with ${shape.what}`);
+        run = await runSpSession(p, spPlan(`read-${at + 1}`, dir, shape.session), reads.map((item) => item.length), onLine);
+        lines.push(...run.lines);
+        if (!stoppedAtStartup(run)) break;
+    }
+    return { ...run!, lines };
+}
+
+/**
+ * The SP Flash Tool write: a scatter beside the image in which ANDROID is the only downloadable
+ * partition, a check session (four 4 KiB read-backs: the system superblock, the next
+ * partition's, the block that names the software, and the first sector of the user area) and
+ * the write session (Download Only by that scatter, then the head and tail read-backs, and the
+ * whole image when asked). The check session loads the same scatter and image as the write, so
+ * a tool that will not take them says so before the player is touched.
+ */
+async function planSpWrite(p: FirmwarePlatform, inputs: WriteInputs, unitId: string, src: WriteSource, imageSha256: string, imageSizeBytes: number): Promise<WriteArtifacts> {
+    const { layout, imagePath } = src;
+    const tool = await requireSpFlash(p);
+    const unit = await readUnit(p, inputs.firmwareDir, unitId);
+    if (!unit?.anchor) throw new InstallerError('this player’s folder does not say what its software is; read the player again');
+    if (!src.manifest) throw new InstallerError('the read did not identify this player’s firmware; read the player again');
+    const problems = spFlashLayoutProblems(layout, src.manifest);
+    if (problems.length) throw new InstallerError(`this player cannot be written through SP Flash Tool: ${problems.join('; ')}`);
+    const shift = layout.addressShift ?? 0;
+    if (shift !== 0 && inputs.skipPlayerCheck) throw new InstallerError('SP Flash Tool reads this player at shifted addresses, so the check before the write cannot be left out');
+    if (imageSizeBytes % 512 !== 0) throw new InstallerError(`${p.basename(imagePath)} is not a whole number of sectors`);
+    // The image must be of the same software as the player it is for: same file, same place.
+    const anchor = await locateAnchor(p, imagePath).catch(asInstallerError);
+    if (!sameAnchor(anchor, unit.anchor)) throw new InstallerError(`${p.basename(imagePath)} is not made from this player’s software; read the player again`);
+    const a = layout.android;
+    const anchorStart = a.start + anchor.block * anchor.blockSize;
+    if (anchorStart + anchor.blockSize > a.end) throw new InstallerError('the block that names the software lies outside the system partition');
+
+    const base = unitDir(p, inputs.firmwareDir, unitId);
+    const dir = p.join(base, DEVICE_DIR);
+    await p.mkdirp(dir);
+    if (p.dirname(imagePath) !== p.join(base, ...src.folder.split('/'))) throw new InstallerError(`${imagePath} is not where the plan expects it`);
+    const verify = inputs.verify ?? 'edges';
+    const headFile = p.join(dir, HEAD_FILE);
+    const tailFile = p.join(dir, TAIL_FILE);
+    const fullFile = verify === 'full' ? p.join(dir, FULL_FILE) : undefined;
+    const superblockFile = p.join(dir, CHECK_SUPERBLOCK_FILE);
+    const endFile = p.join(dir, CHECK_END_FILE);
+    const anchorFile = p.join(dir, CHECK_ANCHOR_FILE);
+    const tableFile = p.join(dir, CHECK_TABLE_FILE);
+    for (const file of [headFile, tailFile, p.join(dir, FULL_FILE), superblockFile, endFile, anchorFile, tableFile, p.join(dir, PROBE_FILE)]) await p.remove(file).catch(() => undefined);
+
+    const scatterFile = p.join(p.dirname(imagePath), SP_SCATTER_FILE);
+    let scatterText: string;
+    try {
+        scatterText = androidOnlyScatter(src.manifest, p.basename(imagePath));
+    } catch (e) {
+        return asInstallerError(e);
+    }
+    await p.writeText(scatterFile, scatterText);
+
+    const id = `write-${inputs.action}-${Date.now().toString(36)}`;
+    const session = { chip: src.manifest.platform.soc, daFile: tool.daFile, scatterFile };
+    const checkReads: SpReadItem[] = [
+        { start: a.start, length: SP_READ_UNIT, file: superblockFile },
+        { start: a.end, length: SP_READ_UNIT, file: endFile },
+        { start: anchorStart, length: Math.max(anchor.blockSize, SP_READ_UNIT), file: anchorFile },
+        { start: shift, length: SP_READ_UNIT, file: tableFile },
+    ];
+    const check = inputs.skipPlayerCheck ? null : spPlan(`${id}-check`, dir, { ...session, reads: checkReads });
+    const reads: SpReadItem[] = [
+        { start: a.start, length: HEAD_TAIL_BYTES, file: headFile },
+        { start: a.start + a.size - HEAD_TAIL_BYTES, length: HEAD_TAIL_BYTES, file: tailFile },
+        ...(fullFile ? [{ start: a.start, length: imageSizeBytes, file: fullFile }] : []),
+    ];
+    const write = spPlan(id, dir, { ...session, download: true, reads });
+    const table = targetPartition(src.manifest);
+    const checklist = [
+        `Only the system partition is written, where the player’s own partition table puts it (${table.name}, ${table.physicalStart} + ${table.size}). SP Flash Tool compares that table with the player before it writes, and the read found the partition ${shift ? `there, 0x${shift.toString(16)} further on in the tool’s own counting` : 'exactly there'}.`,
+        `The image is ${WRITE_WHAT[inputs.action]}, ${p.basename(imagePath)} (${imageSha256.slice(0, 16)}…), checked just now.`,
+        check
+            ? 'SP Flash Tool does not report the chip’s own id, so the player is checked by its software: a first short session reads four small pieces back and nothing is written unless they are the ones this image was made from. A second player with exactly the same factory software would pass that check.'
+            : 'The check of the connected player was switched off for this write. Make sure the connected player is the one this image belongs to.',
+        check
+            ? 'The player is connected with a data cable and is restarted with the cable in twice: once for the check, once for the write, each time when the tool says it is waiting.'
+            : 'The player is connected with a data cable and will be restarted with the cable in when the tool says it is waiting.',
+        'Do not unplug during the write. An interrupted write is repaired by writing again.',
+        'The first and the last MiB are read back and compared with the image afterwards.',
+        ...(fullFile ? ['Then the whole image is read back and compared.'] : []),
+        'After the write the player restarts by itself. If its screen stays dark, press the little hole once.',
+    ];
+    return {
+        action: inputs.action, imagePath, imageSha256, imageSizeBytes, layout, unitUuid: a.uuid, firmwareVersion: src.firmwareVersion,
+        plan: { id, dir, lines: [] }, backend: 'spflash',
+        spFlash: { check, write, scatterFile, anchor, addressShift: shift, superblockFile, endFile, anchorFile, tableFile, checkLengths: checkReads.map((item) => item.length), writeLengths: reads.map((item) => item.length) },
+        firmwareDir: inputs.firmwareDir, unitId, expectCid: null, verify, probeFile: anchorFile, headFile, tailFile, ...(fullFile ? { fullFile } : {}), checklist,
+    };
+}
+
+/** What the check session's read-backs say about the connected player; null when it is the one the image is for. */
+async function checkConnectedPlayer(p: FirmwarePlatform, a: WriteArtifacts, sp: SpFlashWrite): Promise<string | null> {
+    const superblock = parseSuperblock(await p.readBytes(sp.superblockFile, 0, SP_READ_UNIT));
+    if (!superblock || superblock.fsBytes !== a.layout.android.size) return 'the system partition of the connected player is not what was read on this computer';
+    if (!parseSuperblock(await p.readBytes(sp.endFile, 0, SP_READ_UNIT))) return 'the partition after the system partition is not where it was when this player was read';
+    if (!(await anchorMatches(p, sp.anchor, sp.anchorFile))) return 'the connected player does not carry the software this image was made from';
+    return null;
+}
+
+/**
+ * THE destructive step through SP Flash Tool: the check session, then the write session.
+ *
+ * How the result is read (the tool's exit code alone is not trusted either way; the community's
+ * updater found it non-zero after good writes and zero after partial ones):
+ *   - verified: the tool said its download finished AND the read-backs match the image. Normally
+ *     it also printed its completion line; if it did not (it sometimes dies while tidying up),
+ *     the write still counts, with a note that the player may need restarting by hand.
+ *   - not written: the tool never started its download command. The player is as it was.
+ *   - anything else: not verified, with the most precise sentence the evidence allows.
+ * A session that writes ends with the player restarting itself; one that stops early leaves it
+ * waiting with a dark screen.
+ */
+async function executeSpWrite(p: FirmwarePlatform, a: WriteArtifacts, onMtk?: (progress: MtkProgress | null, line: string) => void, onSession?: (session: WriteSession) => void): Promise<WriteOutcome> {
+    const sp = a.spFlash;
+    if (!sp) throw new InstallerError('this write was not planned for SP Flash Tool');
+    await requireSpFlash(p);
+    const lines: string[] = [];
+    let code: number;
+    let verification: WriteVerification;
+    let wroteData = false;
+    try {
+        if (sp.check) {
+            onSession?.('check');
+            const check = await runSpSession(p, sp.check, sp.checkLengths, onMtk);
+            lines.push(...check.lines);
+            if (stoppedAtStartup(check)) {
+                throw new InstallerError(`SP Flash Tool would not load the prepared image and its partition table (exit ${check.result.code}: ${lastSpFlashError(check.lines)}). The player was not touched.`);
+            }
+            const files = await Promise.all([sp.superblockFile, sp.endFile, sp.anchorFile, sp.tableFile].map((file) => p.stat(file)));
+            if (!check.completed || files.some((file) => !file.exists || file.size < 512)) {
+                throw new UnconfirmedPlayerError(`Could not check which player is connected (${lastSpFlashError(check.lines)}). Nothing was written. Restart the player and try again.`);
+            }
+            const problem = await checkConnectedPlayer(p, a, sp);
+            if (problem) throw new WrongPlayerError(`This is not the player this software belongs to: ${problem}. Nothing was written. Connect that player, or read this one first.`, a.unitId, null);
+            // The second landmark for a player the tool reads at shifted addresses: the user area must start at that shift.
+            if (sp.addressShift !== 0 && !isPartitionTableSector(await p.readBytes(sp.tableFile, 0, 512))) {
+                throw new InstallerError(`SP Flash Tool reads this player 0x${sp.addressShift.toString(16)} bytes after its partition table’s addresses, and the start of the player’s storage was not found at that same distance. Writing through SP Flash Tool is not safe on this player, so nothing was written. Please report these numbers.`);
+            }
+        }
+        onSession?.('write');
+        const write = await runSpSession(p, sp.write, sp.writeLengths, onMtk);
+        lines.push(...write.lines);
+        code = write.result.code;
+        // No word from the runner about what the tool said: assume it wrote.
+        wroteData = write.result.spFlash?.wroteData ?? true;
+        verification = await verifyWrite(p, a);
+        const seen = write.result.spFlash;
+        const why = () => lastSpFlashError(write.lines);
+        if (write.completed) {
+            // The tool restarts the player after a write whatever the read-backs say.
+            if (!verification.ok) verification.detail = `${verification.detail.replace('do not start the player blindly; ', '')}. SP Flash Tool restarts the player by itself after a write, so it may already be starting`;
+        } else if (seen?.downloadSucceeded && verification.ok) {
+            code = 0;
+            verification.detail = `${verification.detail}; SP Flash Tool did not finish cleanly afterwards (exit ${write.result.code}), so if the player’s screen stays dark, restart it by hand`;
+        } else {
+            const matched = verification.ok;
+            verification.ok = false;
+            verification.detail = stoppedAtStartup(write)
+                ? `SP Flash Tool would not load the prepared image and its partition table (exit ${code}: ${why()}). Nothing was sent to the player`
+                : seen && !seen.wroteData
+                    ? `SP Flash Tool stopped before it wrote anything (exit ${code}): ${why()}`
+                    : seen?.downloadSucceeded
+                        ? `SP Flash Tool said the write succeeded, but the read-back that confirms it did not finish (exit ${code}: ${why()}). Restart the player by hand; if it does not start properly, write again`
+                        : matched
+                            ? `the read-backs match the image, but SP Flash Tool did not say the write finished (exit ${code}: ${why()}); write again to be sure`
+                            : `SP Flash Tool exit ${code}: ${why()}. Treat the player as possibly half-written: write again, or restore`;
+        }
+    } finally {
+        for (const file of [sp.superblockFile, sp.endFile, sp.anchorFile, sp.tableFile]) await p.remove(file).catch(() => undefined);
+        if (a.fullFile) await p.remove(a.fullFile).catch(() => undefined);
+    }
+    // The player now runs its original: an upgrade read or prepared from what it ran before must not be offered.
+    if (verification.ok && a.action === 'restore') await dropUpgradeReports(p, unitDir(p, a.firmwareDir, a.unitId));
+    return { code, mtkLog: keepTail(lines), verification, emmcCid: null, adoption: 'none', wroteData };
 }
 
 // ---------------------------------------------------------------------------------------------
