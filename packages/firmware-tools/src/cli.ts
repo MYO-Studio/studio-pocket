@@ -46,10 +46,11 @@ const usage = `usage:
                                                                 write the prepared image (or the kept original) back and verify
                                                                 the first and last MiB (--verify full: the whole image). Refuses a player
                                                                 other than the unit's. Asks you to type WRITE unless --yes.
-                                                                A unit read through SP Flash Tool is written through it: a short check
-                                                                session first, then the write (two restarts of the player).
-                                                                --skip-player-check leaves that check out (SP Flash Tool units only; a last
-                                                                resort for a player too damaged to be recognised).
+                                                                A unit read through SP Flash Tool is written through it: a short session
+                                                                that checks the player's software first, then the write (two restarts of
+                                                                the player; keep the same player connected, the write is not tied to it).
+                                                                --skip-player-check leaves that check out (SP Flash Tool units only; for a
+                                                                player an unfinished write left too damaged to be recognised).
   read-device names the player itself (unit <id>); the other commands take --unit <id>, default: the player read last.
 
   studio-pocket-firmware inspect <image>                                  identify an image (ext4 / sparse) and print its superblock
@@ -100,7 +101,7 @@ const need = (flags: Record<string, string>, name: string): string => {
 };
 
 const log = (line: string) => console.log(line);
-const defaultManifests = ['y2-stock-3.2.1.json', 'y2-stock-3.2.0-fm.json', 'y2-stock-3.2.4.json', 'y2-stock-3.2.8.json'].map((n) => new URL(`./manifests/${n}`, import.meta.url).pathname);
+const defaultManifests = ['y2-stock-3.2.1.json', 'y2-stock-3.2.0-fm.json', 'y2-stock-3.2.4.json', 'y2-stock-3.2.8.json'].map((n) => fileURLToPath(new URL(`./manifests/${n}`, import.meta.url)));
 
 function mtkEcho(progress: ReturnType<typeof parseMtkLine>, line: string): void {
     if (progress?.phase === 'read' || progress?.phase === 'write') {

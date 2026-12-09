@@ -9,7 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
-import { isPartitionTableSector, spFlashLayoutProblems, spFlashWindowForManifest, type DeviceLayout } from '../src/layout.js';
+import { spFlashLayoutProblems, spFlashWindowForManifest, type DeviceLayout } from '../src/layout.js';
 import { parseManifest } from '../src/manifest.js';
 import { findTool, nodePlatform } from '../src/node.js';
 import {
@@ -207,14 +207,30 @@ describe('the tool’s output', () => {
     it('keeps the evidence a runner decides on', () => {
         const e = noSpFlashEvidence();
         noteSpFlashLine(e, toolLine('Begin'));
-        expect(e).toEqual({ completed: false, reachedDevice: false, wroteData: false, downloadSucceeded: false });
+        expect(e).toEqual({ completed: false, reachedDevice: false, wroteData: false, downloadSucceeded: false, stoppedBeforeWrite: false });
         noteSpFlashLine(e, toolLine(SP_GENERAL_DONE_LINE));
         expect(e.reachedDevice).toBe(true);
         noteSpFlashLine(e, toolLine('executing DADownloadAll...'));
         expect(e).toMatchObject({ wroteData: true, downloadSucceeded: false });
         noteSpFlashLine(e, toolLine(SP_DOWNLOAD_OK_LINE));
         noteSpFlashLine(e, toolLine(SP_COMPLETE_LINE));
-        expect(e).toEqual({ completed: true, reachedDevice: true, wroteData: true, downloadSucceeded: true });
+        expect(e).toEqual({ completed: true, reachedDevice: true, wroteData: true, downloadSucceeded: true, stoppedBeforeWrite: false });
+    });
+
+    it('takes the tool’s word that it stopped before any write, but only before a download line', () => {
+        for (const said of ['Connect BROM failed: S_TIMEOUT(1042)', 'Failed to Connect DA', 'Failed to find USB port', 'PMT changed for the ROM; it must be downloaded.']) {
+            const e = noSpFlashEvidence();
+            noteSpFlashLine(e, toolLine(said));
+            expect(e.stoppedBeforeWrite, said).toBe(true);
+        }
+        const late = noSpFlashEvidence();
+        noteSpFlashLine(late, toolLine('Downloading images...'));
+        noteSpFlashLine(late, toolLine('Connect BROM failed'));
+        expect(late).toMatchObject({ wroteData: true, stoppedBeforeWrite: false });
+        // An error that can come after a write began says nothing either way.
+        const other = noSpFlashEvidence();
+        noteSpFlashLine(other, toolLine('Download failed.'));
+        expect(other.stoppedBeforeWrite).toBe(false);
     });
 
     // The desktop's Rust runner matches the same strings (apps/desktop/src-tauri/src/spflash.rs); change both together.
@@ -254,32 +270,28 @@ describe('layouts measured through SP Flash Tool', () => {
         hex: { androidStart: '', androidSize: '', androidEnd: '' }, ...over,
     });
 
-    it('reads from the table’s address, with room for the boot areas', () => {
-        expect(spFlashWindowForManifest(manifest)).toEqual({ start, length: size + 0x1400000 + 0x100000 });
+    it('reads from before the table’s address to past the partition, so a partition on either side is still seen', () => {
+        // The tested Y2's partition sits 0x880000 before the scatter's linear address; mtkclient's addresses are 0xb80000 after the table's.
+        const window = spFlashWindowForManifest(manifest);
+        expect(window).toEqual({ start: start - 0x1400000, length: 0x1400000 + size + 0x1400000 + 0x100000 });
+        for (const at of [start - 0x880000, start, start + 0xb80000]) {
+            expect(at).toBeGreaterThanOrEqual(window.start);
+            expect(at + size + 0x1000).toBeLessThanOrEqual(window.start + window.length);
+        }
     });
 
-    it('accepts the table’s own address and a shift of up to the boot areas', () => {
+    it('accepts only the table’s own address', () => {
         expect(spFlashLayoutProblems(layout(0), manifest)).toEqual([]);
-        expect(spFlashLayoutProblems(layout(0xb80000), manifest)).toEqual([]);
-        expect(spFlashLayoutProblems(layout(0x1400000), manifest)).toEqual([]);
     });
 
     it('refuses everything else, with the numbers', () => {
-        expect(spFlashLayoutProblems(layout(0x1410000), manifest)[0]).toMatch(/found at 0x6590000, the partition table puts it at 0x5180000/);
+        expect(spFlashLayoutProblems(layout(0xb80000), manifest)[0]).toMatch(/found at 0x5d00000, 0xb80000 after the partition table’s address \(0x5180000\)/);
+        expect(spFlashLayoutProblems(layout(-0x880000), manifest)[0]).toMatch(/found at 0x4900000, 0x880000 before the partition table’s address \(0x5180000\)/);
         expect(spFlashLayoutProblems(layout(0, { addressSpace: 'mtkclient-linear' }), manifest)[0]).toMatch(/not measured through SP Flash Tool/);
         expect(spFlashLayoutProblems({ ...layout(0), addressSpace: undefined }, manifest)[0]).toMatch(/not measured through SP Flash Tool/);
-        expect(spFlashLayoutProblems(layout(0x10000, { addressShift: 0 }), manifest)[0]).toMatch(/records an address shift of 0x0, its addresses say 0x10000/);
         expect(spFlashLayoutProblems(layout(0, { endMarker: null }), manifest)[0]).toMatch(/partition after the system partition/);
         const small = layout(0);
         small.android.size -= 0x1000;
         expect(spFlashLayoutProblems(small, manifest)[0]).toMatch(/system filesystem is .* bytes, the partition is/);
-    });
-
-    it('knows a partition-table sector by its last two bytes', () => {
-        const sector = new Uint8Array(512);
-        expect(isPartitionTableSector(sector)).toBe(false);
-        sector[510] = 0x55; sector[511] = 0xaa;
-        expect(isPartitionTableSector(sector)).toBe(true);
-        expect(isPartitionTableSector(sector.subarray(0, 511))).toBe(false);
     });
 });

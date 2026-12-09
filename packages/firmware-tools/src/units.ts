@@ -14,7 +14,9 @@ import { isContentUnit, type ContentAnchor, type FlashBackend } from './spflash.
 /**
  * One folder per player under the firmware dir, keyed by the eMMC CID (32 lowercase hex), or,
  * for a player read through SP Flash Tool (which does not report that id), by `sp-` and 32 hex
- * digits made from what its software is (./spflash.ts, contentUnitId):
+ * digits made from what its software is (./spflash.ts, contentUnitId). Such a folder names a
+ * build, not a player: players with the same factory software share it, and originals/ keeps the
+ * original of each one that differs from the one in stock/.
  *
  *   units/<unitId>/unit.json   who the player is (the only place the full CID is stored)
  *   units/<unitId>/device/     reports, layout, write plans and read-backs

@@ -73,16 +73,22 @@ export const EXTRA_TOOL_DIRS = [
     '/usr/sbin',
 ];
 
-/** Searches `firstDirs`, then PATH, then `extraDirs`, for an executable `name`. */
-export async function findTool(name: string, extraDirs: string[] = EXTRA_TOOL_DIRS, firstDirs: string[] = []): Promise<string | null> {
+/** The file names an executable `name` can have: on Windows `name.exe` first (the bundled e2fsprogs are .exe files), then the bare name. */
+export const toolFileNames = (name: string, platform: NodeJS.Platform = process.platform): string[] =>
+    platform === 'win32' && !/\.(exe|cmd|bat)$/i.test(name) ? [`${name}.exe`, name] : [name];
+
+/** Searches `firstDirs`, then PATH, then `extraDirs`, for an executable `name` (`name.exe` on Windows). */
+export async function findTool(name: string, extraDirs: string[] = EXTRA_TOOL_DIRS, firstDirs: string[] = [], platform: NodeJS.Platform = process.platform): Promise<string | null> {
     const dirs = [...firstDirs, ...(process.env.PATH ?? '').split(path.delimiter).filter(Boolean), ...extraDirs];
     for (const dir of dirs) {
-        const candidate = path.join(dir, name);
-        try {
-            await access(candidate, constants.X_OK);
-            return candidate;
-        } catch {
-            // keep looking
+        for (const file of toolFileNames(name, platform)) {
+            const candidate = path.join(dir, file);
+            try {
+                await access(candidate, constants.X_OK);
+                return candidate;
+            } catch {
+                // keep looking
+            }
         }
     }
     return null;
@@ -121,7 +127,7 @@ export function sha256Bytes(data: Uint8Array | string): string {
 export async function findMtk(): Promise<string | null> {
     const env = process.env.STUDIO_POCKET_MTK_BIN;
     if (env) return env;
-    const venv = new URL('../../../firmware/tools/mtkclient-venv/bin/mtk', import.meta.url).pathname;
+    const venv = fileURLToPath(new URL('../../../firmware/tools/mtkclient-venv/bin/mtk', import.meta.url));
     try {
         await access(venv, constants.X_OK);
         return venv;
@@ -388,8 +394,9 @@ function killTree(child: import('node:child_process').ChildProcess): void {
 
 /**
  * The tool's own log of the session that started at `since`: the newest SP_FT_Dump_* folder under
- * its log folder that was touched since then. Used only when the tool's console output did not
- * reach the pipes (some failures are only written there). Empty when there is none.
+ * its log folder that was touched since then. It is the tool's whole account of the session:
+ * the runner counts it as evidence after every session that did not finish, and passes its lines
+ * on when the console output did not reach the pipes at all. Empty when there is none.
  */
 export async function spFlashOwnLog(since: number, env: NodeJS.ProcessEnv = process.env): Promise<string[]> {
     const root = env[SPFLASH_LOG_DIR_ENV] ?? (process.platform === 'win32' ? path.join(env.PROGRAMDATA ?? 'C:\\ProgramData', 'SP_FT_Logs') : null);
@@ -448,10 +455,17 @@ export async function runSpFlash(plan: SpFlashPlan, onLog: (line: string) => voi
         child.on('close', (code) => {
             if (grace) clearTimeout(grace);
             void (async () => {
-                // Nothing on the pipes: the tool's own log of this session is the only account of it.
-                if (!sawOutput) for (const line of await spFlashOwnLog(started, env)) emit(line);
+                // The tool's own log is its whole account of the session. Nothing on the pipes: it is
+                // the only account, so its lines are passed on. Otherwise it is only counted, because
+                // pipes that carried some lines may still have lost the ones that say a write began.
+                const piped = sawOutput;
+                const own = evidence.completed && evidence.downloadSucceeded ? [] : await spFlashOwnLog(started, env);
+                for (const line of own) {
+                    if (piped) noteSpFlashLine(evidence, line);
+                    else emit(line);
+                }
                 if (grace) clearTimeout(grace);
-                const seen = sawOutput ? { spFlash: { reachedDevice: evidence.reachedDevice, wroteData: evidence.wroteData, downloadSucceeded: evidence.downloadSucceeded } } : {};
+                const seen = sawOutput ? { spFlash: { reachedDevice: evidence.reachedDevice, wroteData: evidence.wroteData, downloadSucceeded: evidence.downloadSucceeded, stoppedBeforeWrite: evidence.stoppedBeforeWrite && !evidence.wroteData, ownLog: own.length > 0 } } : {};
                 if (evidence.completed) return resolve({ code: 0, ...seen, stdout, stderr });
                 // Windows hands the tool's negative codes over as large unsigned numbers; a POSIX stand-in (tests) as 256 minus the number.
                 const exit = code === null ? 1 : process.platform === 'win32' ? code | 0 : code > 127 ? code - 256 : code;

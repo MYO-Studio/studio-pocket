@@ -13,7 +13,7 @@
 # FAKE_SP_DEVICE      a file that plays the eMMC (the same file fake-mtk.sh uses)
 # FAKE_SP_USER_START  where the user area starts in that file (hex or decimal; default 0)
 # FAKE_SP_SHIFT       the tool's read-back address minus the scatter's physical address (default 0):
-#                     a read at A returns the user area's bytes at A - shift; below the shift it fails
+#                     a read at A returns the user area's bytes at A - shift; below the shift it reads zeros
 # FAKE_SP_PMT         "NAME:start:size" (hex): the partition table "on the player" for that one
 #                     partition; a download whose scatter says otherwise is refused, as the tool does
 # FAKE_SP_REFUSE      comma list of session shapes the tool's start-up refuses with exit -3:
@@ -25,8 +25,9 @@
 #                     after-download: everything runs but the tool dies before its last line;
 #                     exit-code: everything runs, last line printed, then exit 1
 # FAKE_SP_LINGER      seconds to keep running after the last line (a tool that does not exit)
-# FAKE_SP_SILENT      1: print nothing (a console that did not reach the pipes); with
-#                     FAKE_SP_LOG_DIR the lines go to <dir>/SP_FT_Dump_x/QT_FLASH_TOOL.log instead
+# FAKE_SP_SILENT      1: print nothing (a console that did not reach the pipes)
+# FAKE_SP_LOSSY       1: the lines of the download command do not reach the pipes (the rest do)
+# FAKE_SP_LOG_DIR     every line also goes to <dir>/SP_FT_Dump_x/QT_FLASH_TOOL.log, the tool's own log
 # FAKE_SP_RECORD      a file that gets one line per run: the session's shape and its arguments
 set -uo pipefail
 [ "${1:-}" = "-r" ] || { echo "Invalid parameter."; exit 255; }
@@ -39,7 +40,8 @@ import os, sys, time, xml.etree.ElementTree as ET
 silent = os.environ.get('FAKE_SP_SILENT') == '1'
 log_dir = os.environ.get('FAKE_SP_LOG_DIR')
 own_log = None
-if silent and log_dir:
+lossy = os.environ.get('FAKE_SP_LOSSY') == '1'
+if log_dir:
     os.makedirs(os.path.join(log_dir, 'SP_FT_Dump_x'), exist_ok=True)
     own_log = open(os.path.join(log_dir, 'SP_FT_Dump_x', 'QT_FLASH_TOOL.log'), 'w')
 
@@ -47,7 +49,7 @@ def say(text, func='ConsoleMode::ConsoleModeEntry::Run', src='ConsoleModeEntry.c
     out = '12/05/2026 10:00:00.000 FlashTool[1234][5678][D]: %s(): %s(%s,%d)' % (func, text, src, line)
     if own_log:
         own_log.write(out + '\n'); own_log.flush()
-    if not silent:
+    if not silent and not (lossy and ('Download' in src or 'DLOnly' in src)):
         sys.stdout.write(out + '\n'); sys.stdout.flush()
 
 def num(name, default=0):
@@ -183,11 +185,10 @@ if items:
             start = int(item.get('start-address'), 16)
             length = int(item.get('readback-length'), 16)
             say('Readback inited...', 'BromReadbackArg::cb_readback_init', 'BromReadbackArg.cpp', 60)
-            if start < shift:
-                say('Readback failed.', 'ReadbackCommand::exec', 'ReadbackCommand.cpp', 50)
-                say('Exception: err_code[3149], err_msg[S_DA_SDMMC_READ_FAILED]', line=186); leave(1)
-            dev.seek(user_start + start - shift)
-            data = dev.read(length)
+            at_file = user_start + start - shift
+            before = min(length, max(0, -at_file))
+            dev.seek(max(0, at_file))
+            data = b'\0' * before + dev.read(length - before)
             data += b'\0' * (length - len(data))
             os.makedirs(os.path.dirname(item.text.strip()), exist_ok=True)
             with open(item.text.strip(), 'wb') as out:

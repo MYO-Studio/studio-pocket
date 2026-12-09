@@ -31,7 +31,17 @@ export interface RunResult {
      * session got. Absent when the runner saw no output at all: callers then assume the worst
      * (a player was involved, something may have been written).
      */
-    spFlash?: { reachedDevice: boolean; wroteData: boolean; downloadSucceeded: boolean };
+    spFlash?: {
+        reachedDevice: boolean;
+        wroteData: boolean;
+        downloadSucceeded: boolean;
+        /** The tool said it stopped at a point that comes before any write (no player found, the agent not started, the partition table refused), and no download line had been seen. */
+        stoppedBeforeWrite?: boolean;
+        /** The tool's own log file of this session was found and counted too, so a mark that is absent is absent from the tool's whole account, not just from the pipes. */
+        ownLog?: boolean;
+    };
+    /** SP Flash Tool sessions only: the caller cancelled the session and the tool was ended. `spFlash` still says how far it had got. */
+    cancelled?: boolean;
     stdout: string;
     stderr: string;
 }

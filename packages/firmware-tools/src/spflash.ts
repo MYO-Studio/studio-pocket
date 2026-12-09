@@ -25,17 +25,20 @@ import type { FirmwarePlatform } from './platform.js';
  *   what the stock scatter calls physical_start_addr. mtkclient's legacy addresses for the same
  *   bytes are 0xB80000 higher on the tested Y2 (the boot regions in front of the user area).
  *   Nobody has measured SP Flash Tool's on a Y2 yet, so the read measures it: it looks for the
- *   system partition from the table's address onwards and records how far off it was (the
- *   "address shift", 0 when the tool behaves as documented). A layout always says which tool's
- *   addresses it is in and is never used with the other tool (./layout.ts).
+ *   system partition on both sides of the table's address and records how far off it was (the
+ *   "address shift"). Only a player read exactly at the table's address (shift 0) is kept and
+ *   written; any other is reported with its numbers. A layout always says which tool's addresses
+ *   it is in and is never used with the other tool (./layout.ts).
  * - Writing. The tool writes by its scatter file, in Download Only mode, and first compares
  *   the scatter with the partition table on the player (it refuses when they differ). So the
  *   engine writes a scatter in which ANDROID is the only downloadable partition. Where the
  *   bytes go is the tool's decision, exactly as when the player's maker flashes it; the
  *   read-backs that verify the write follow in the same session.
  * - Identity. The tool does not print the eMMC id, so a player cannot be named by it. A
- *   player read through this tool is filed by what its software is (the content anchor below),
- *   and a short check session before every write reads that anchor back from the player.
+ *   player read through this tool is filed by what its software is (the content anchor below):
+ *   the folder names a build, not a player, and every player with that factory software shares
+ *   it. A short check session before every write reads that anchor back from the player. That is
+ *   a check of software, in a session of its own; it does not tie the write to one player.
  * - Restart. A session that writes ends by arming the player's watchdog: the player restarts
  *   by itself about three seconds after the last read-back. A session that only reads leaves
  *   the player waiting (dark screen) until it is restarted by hand.
@@ -378,14 +381,27 @@ export interface SpFlashEvidence {
     wroteData: boolean;
     /** The tool said its download finished: every image was sent and accepted. */
     downloadSucceeded: boolean;
+    /**
+     * The tool said it stopped at a point that comes before any write (SP_BEFORE_WRITE_MARKS) and
+     * no download line had been seen by then. With `wroteData` false this is the tool's own word
+     * that nothing was written, which the mere absence of download lines is not: output can be lost.
+     */
+    stoppedBeforeWrite: boolean;
 }
 
-export const noSpFlashEvidence = (): SpFlashEvidence => ({ completed: false, reachedDevice: false, wroteData: false, downloadSucceeded: false });
+export const noSpFlashEvidence = (): SpFlashEvidence => ({ completed: false, reachedDevice: false, wroteData: false, downloadSucceeded: false, stoppedBeforeWrite: false });
 
 /** A line with any of these means the tool loaded its files and went on to look for the player (ConsoleMode/ConsoleModeEntry.cpp, Conn/*.cpp). */
 export const SP_REACHED_DEVICE_MARKS = [SP_GENERAL_DONE_LINE, 'Connection create done', 'Search usb', 'Scanning USB port', 'Connecting to BROM'] as const;
 /** A line with any of these means the tool started its download command (Cmd/DADownloadAll.cpp, Arg/BromDownloadArg.cpp). */
 export const SP_WROTE_DATA_MARKS = ['executing DADownloadAll', 'Downloading images', 'Downloading bootloader', 'of image data has been sent', 'Download Succeeded'] as const;
+
+/**
+ * A line with any of these means the session ended before a download could begin: no player was
+ * found, the agent did not start (Conn/Connection.cpp, Conn/ConnMedia.cpp), or the download
+ * command compared the scatter with the player's partition table and refused (Cmd/DLOnlyCommand.cpp).
+ */
+export const SP_BEFORE_WRITE_MARKS = ['Connect BROM failed', 'Failed to Connect DA', 'Failed to find USB port', 'PMT changed'] as const;
 
 /**
  * Folds one output line into the evidence. The desktop's runner does the same in Rust
@@ -396,6 +412,7 @@ export function noteSpFlashLine(evidence: SpFlashEvidence, raw: string): void {
     if (raw.includes(SP_COMPLETE_LINE)) evidence.completed = true;
     if (SP_REACHED_DEVICE_MARKS.some((mark) => raw.includes(mark))) evidence.reachedDevice = true;
     if (SP_WROTE_DATA_MARKS.some((mark) => raw.includes(mark))) evidence.wroteData = true;
+    if (!evidence.wroteData && SP_BEFORE_WRITE_MARKS.some((mark) => raw.includes(mark))) evidence.stoppedBeforeWrite = true;
     if (raw.includes(SP_DOWNLOAD_OK_LINE)) evidence.downloadSucceeded = true;
 }
 
@@ -415,7 +432,7 @@ export function lastSpFlashError(lines: string[]): string {
 // The content anchor: how a player is recognised without its eMMC id
 // ---------------------------------------------------------------------------------------------
 
-/** Players read through SP Flash Tool are filed under units/sp-<32 hex>/ (./units.ts). */
+/** Players read through SP Flash Tool are filed under units/sp-<32 hex>/ (./units.ts): one folder per factory software, not per player. */
 export const CONTENT_UNIT = /^sp-[0-9a-f]{32}$/;
 export const isContentUnit = (id: string): boolean => CONTENT_UNIT.test(id);
 
@@ -430,7 +447,8 @@ export const ANCHOR_PATH = '/build.prop';
  * with debugfs does not move it. So the same block holds the same bytes on a player whether it
  * runs its original software, Studio Pocket, or a half-finished write of either, and holds
  * something else on a player with another build. It cannot tell two players with the same
- * factory software apart; their system images are interchangeable, so that is not a danger.
+ * factory software apart, and their system images need not be identical beyond this block: the
+ * installer keeps every distinct original it reads (installer.ts, keepEarlierOriginal).
  */
 export interface ContentAnchor {
     path: string;
