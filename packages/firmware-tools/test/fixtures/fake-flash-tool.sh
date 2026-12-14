@@ -18,7 +18,11 @@
 #                     partition; a download whose scatter says otherwise is refused, as the tool does
 # FAKE_SP_REFUSE      comma list of session shapes the tool's start-up refuses with exit -3:
 #                     rom-list (a scatter with an image list), autoload-missing (a scatter, no list,
-#                     and a downloadable image that is not there), no-scatter
+#                     and a downloadable image that is not there), autoload-single (a scatter that
+#                     marks exactly one partition downloadable), no-scatter
+# FAKE_SP_NEED_PRELOADER  1: the player's memory must be set up from a preloader image, as on a real
+#                     Y2: unless the scatter names an image for PRELOADER and the tool loaded it, the
+#                     session stops after finding the player with S_DL_GET_DRAM_SETTING_FAIL (5054)
 # FAKE_SP_FAIL        connect | download | readback | after-download | exit-code
 #                     connect: no player is found; download: stops half-way through the image;
 #                     readback: stops at the first read-back (after a download, if there is one);
@@ -96,6 +100,7 @@ say('General Command exec', 'GeneralCommand::exec', 'GeneralCommand.cpp', 17)
 if not os.path.isfile(agent):
     say('Load DA failed', 'GeneralCommand::LoadDA', 'GeneralCommand.cpp', 130); leave(-3)
 parts = []
+loaded = set()
 if scatter:
     if not os.path.isfile(scatter):
         say('DL_LoadScatter failed, ret: S_DL_SCAT_OPEN_FAIL(5010).', 'DLHandle::LoadScatter', 'DLHandle.cpp', 42); leave(-3)
@@ -112,6 +117,13 @@ if scatter:
         missing = [p for p in parts if p.get('is_download') == 'true' and not os.path.isfile(os.path.join(os.path.dirname(scatter), p.get('file_name', '')))]
         if missing and 'autoload-missing' in refuse:
             say('DL_AutoLoad failed, ret: S_DL_LOAD_REGION_NOT_FOUND(5068).', 'DLHandle::AutoLoadRomImages', 'DLHandle.cpp', 32); leave(-3)
+        if 'autoload-single' in refuse and len([p for p in parts if p.get('is_download') == 'true']) == 1:
+            say('DL_AutoLoad failed, ret: S_DL_LOAD_REGION_NOT_FOUND(5068).', 'DLHandle::AutoLoadRomImages', 'DLHandle.cpp', 32); leave(-3)
+        for index, p in enumerate(q for q in parts if q.get('is_download') == 'true'):
+            image = os.path.join(os.path.dirname(scatter), p.get('file_name', ''))
+            if os.path.isfile(image):
+                loaded.add(p.get('partition_name'))
+                say('rom list:Index(%d), Enable(1),Path:%s' % (index, image), 'GeneralCommand::LoadRoms', 'GeneralCommand.cpp', 105)
 elif 'no-scatter' in refuse:
     say('Get Storage type fail, Please load scatter file first!'); leave(-2)
 say('General command exec done!', line=161)
@@ -130,6 +142,9 @@ say('USB port is obtained. path name(/dev/fake), port name(MediaTek USB Port (CO
 say('USB port detected: /dev/fake', 'ConnMediaUSB::PreConnect', 'ConnMedia.cpp', 71)
 say('BROM connected', 'Connection::ConnectBROM', 'Connection.cpp', 85)
 say('Downloading & Connecting to DA...', 'Connection::ConnectDA', 'Connection.cpp', 129)
+if os.environ.get('FAKE_SP_NEED_PRELOADER') == '1' and 'PRELOADER' not in loaded:
+    say('Failed to Connect DA: S_DL_GET_DRAM_SETTING_FAIL(5054)', 'Connection::ConnectDA', 'Connection.cpp', 148)
+    say('Exception: err_code[5054], err_msg[ERROR : S_DL_GET_DRAM_SETTING_FAIL (5054) , MSP ERROE CODE : 0x00.]', line=186); leave(1)
 say('Switching to USB high speed...', 'ConnMediaUSB::PostConnect', 'ConnMedia.cpp', 93)
 say('Scaning DA high speed USB port...', 'ConnMediaUSB::PostConnect', 'ConnMedia.cpp', 129)
 say('Search usb, timeout set as %s ms' % connection.get('timeout-count'), 'ConnMediaUSB::Search', 'ConnMedia.cpp', 21)
@@ -145,6 +160,8 @@ if download:
     if not scatter or roms:
         say('fake tool: a download without a scatter and its image'); leave(-3)
     wanted = [p for p in parts if p.get('is_download') == 'true']
+    if any(p.get('partition_name') != 'ANDROID' for p in wanted):
+        say('fake tool: a download that would write more than ANDROID'); leave(-3)
     pmt = os.environ.get('FAKE_SP_PMT')
     if pmt:
         name, start, size = pmt.split(':')

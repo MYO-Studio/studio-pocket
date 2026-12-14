@@ -261,6 +261,40 @@ export function androidOnlyScatter(manifest: FirmwareManifest, imageFileName: st
     return scatterText(manifest, (name) => (name === target ? { file: imageFileName, download: true } : { file: null, download: false }));
 }
 
+/** The partition that holds the preloader, when the table names an image for it (stock: PRELOADER in EMMC_BOOT_1). */
+export const PRELOADER_PARTITION = 'PRELOADER';
+
+/** The file name the player's partition table gives its preloader image, or null when it names none. */
+export function preloaderFileName(manifest: FirmwareManifest): string | null {
+    const parts = manifest.partitions.filter((part) => part.name === PRELOADER_PARTITION);
+    const file = parts.length === 1 ? parts[0]!.file : null;
+    return file && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(file) ? file : null;
+}
+
+/**
+ * A scatter for sessions that only READ: the player's own table, in which the preloader is the
+ * one partition that names an image (and, with `imageFileName`, ANDROID a second one). The tool
+ * loads the named images from the scatter's folder before it connects, and takes the player's
+ * memory settings out of the preloader; without them it stops with S_DL_GET_DRAM_SETTING_FAIL
+ * (5054). It also prints the list it loaded ("rom list:Index(..)"), which the log keeps.
+ *
+ * Never for a session that downloads: this scatter marks the preloader is_download, and a
+ * download would write it. The installer only ever pairs a download with androidOnlyScatter(),
+ * and the desktop's runner reads the scatter of every download and refuses one that marks
+ * anything but ANDROID.
+ */
+export function readScatter(manifest: FirmwareManifest, imageFileName?: string): string {
+    const preloader = preloaderFileName(manifest);
+    if (!preloader) throw new SpFlashError('the partition table names no preloader image');
+    if (imageFileName !== undefined && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(imageFileName)) throw new SpFlashError(`not a plain image file name: ${imageFileName}`);
+    const target = targetPartition(manifest).name;
+    return scatterText(manifest, (name) => (
+        name === PRELOADER_PARTITION ? { file: preloader, download: true }
+            : name === target && imageFileName !== undefined ? { file: imageFileName, download: true }
+                : { file: null, download: false }
+    ));
+}
+
 /**
  * Drops the tool's own decoration from a line, keeping the text. The tool prints
  * `<date> <time> FlashTool[pid][tid][D]: Class::Method(): text(file.cpp,21)`, and some lines
@@ -286,6 +320,7 @@ const SP_ERRORS: Array<[RegExp, string]> = [
     [/S_COM_PORT_OPEN_FAIL|\b1013\b/, 'the player’s port could not be opened. Close any other flashing tool and try again; if it keeps happening, the MediaTek USB driver is missing'],
     [/S_BROM_CMD_STARTCMD_FAIL|\b2005\b/, 'the player started before the tool could catch it. Restart it with the cable connected while the tool is waiting'],
     [/PMT changed|ERROR_ROM_MUST_ENABLE|\b8502\b/i, 'the partition table on this player is not the one this software expects, so SP Flash Tool refused to write. Nothing was written'],
+    [/S_DL_GET_DRAM_SETTING_FAIL|\b5054\b/, 'SP Flash Tool could not set up the player’s memory, because it had no preloader file with settings for this player. Nothing was read or written'],
     [/S_CHIP_TYPE_NOT_MATCH/, 'the connected device is not the kind of player this was prepared for'],
     [/S_DA_INIT_SYNC_ERROR|S_DA_.*TIMEOUT/, 'the player stopped answering while the download agent was starting. Restart it with the cable connected and try again'],
     [/lib DA NOT match/i, 'the download agent is not the one that belongs to this copy of SP Flash Tool. Use the MTK_AllInOne_DA.bin from the same folder as flash_tool.exe'],

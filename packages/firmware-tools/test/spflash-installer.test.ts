@@ -12,6 +12,7 @@ import {
     DEVICE_DIR, executeWrite, InstallerError, loadDeviceReadReport, loadUnfinishedWrite, ORIGINALS_DIR, planWrite, prepareInstallFromDevice, prepareUpgradeFromDevice, readDeviceSystem,
     UnconfirmedPlayerError, UnfinishedWriteError, WrongPlayerError, type DeviceReadCallbacks, type PrepareCallbacks,
 } from '../src/installer.js';
+import { PRELOADER_FILE_ENV, preloaderPin } from '../src/da.js';
 import type { FirmwareManifest } from '../src/manifest.js';
 import type { MtkProgress } from '../src/mtk.js';
 import type { FirmwarePlatform } from '../src/platform.js';
@@ -51,7 +52,7 @@ async function makeFs(image: string, sizeMb: number, files: Record<string, strin
     await debugfsScript(null, image, script, true);
 }
 
-interface Rig { dir: string; device: string; toolDir: string; record: string; manifest: FirmwareManifest; apk: string; firmwareDir: string; systemImage: string }
+interface Rig { dir: string; device: string; toolDir: string; record: string; manifest: FirmwareManifest; apk: string; firmwareDir: string; systemImage: string; preloader: string }
 
 async function buildRig(dir: string, opts: { build?: string; tableSector?: boolean; device?: string } = {}): Promise<Rig> {
     await mkdir(dir, { recursive: true });
@@ -82,6 +83,10 @@ async function buildRig(dir: string, opts: { build?: string; tableSector?: boole
     await writeFile(path.join(toolDir, SP_FLASH_DA), 'not an agent');
     await writeFile(path.join(toolDir, SP_FLASH_SCHEMA), '<schema/>');
 
+    // A stand-in for the player's preloader image; the engine only ever hands it to the tool.
+    const preloader = path.join(dir, 'own-preloader.bin');
+    await writeFile(preloader, Buffer.alloc(4096, 0x50));
+
     const base = await loadManifest(manifestPath);
     const manifest: FirmwareManifest = {
         ...base,
@@ -91,14 +96,14 @@ async function buildRig(dir: string, opts: { build?: string; tableSector?: boole
         stockLauncher: { ...base.stockLauncher, sizeBytes: 200 * 1024, sha256: await sha256File(launcher) },
         partitions: base.partitions.map((p) => p.name === 'ANDROID' ? { ...p, physicalStart: `0x${ANDROID_PHYS.toString(16)}`, size: `0x${SYSTEM_BYTES.toString(16)}` } : p.name === 'CACHE' ? { ...p, physicalStart: `0x${(ANDROID_PHYS + SYSTEM_BYTES).toString(16)}` } : p),
     };
-    return { dir, device, toolDir, record: path.join(dir, 'sessions.txt'), manifest, apk, firmwareDir: path.join(dir, 'firmware dir'), systemImage };
+    return { dir, device, toolDir, record: path.join(dir, 'sessions.txt'), manifest, apk, firmwareDir: path.join(dir, 'firmware dir'), systemImage, preloader };
 }
 
-const ENV_KEYS = [SPFLASH_DIR_ENV, SPFLASH_LOG_DIR_ENV, 'FAKE_SP_DEVICE', 'FAKE_SP_USER_START', 'FAKE_SP_SHIFT', 'FAKE_SP_PMT', 'FAKE_SP_REFUSE', 'FAKE_SP_FAIL', 'FAKE_SP_LINGER', 'FAKE_SP_SILENT', 'FAKE_SP_LOSSY', 'FAKE_SP_LOG_DIR', 'FAKE_SP_RECORD'];
+const ENV_KEYS = [SPFLASH_DIR_ENV, SPFLASH_LOG_DIR_ENV, 'FAKE_SP_DEVICE', 'FAKE_SP_USER_START', 'FAKE_SP_SHIFT', 'FAKE_SP_PMT', 'FAKE_SP_REFUSE', 'FAKE_SP_FAIL', 'FAKE_SP_LINGER', 'FAKE_SP_SILENT', 'FAKE_SP_LOSSY', 'FAKE_SP_LOG_DIR', 'FAKE_SP_RECORD', 'FAKE_SP_NEED_PRELOADER', PRELOADER_FILE_ENV];
 
 function connect(rig: Rig, extra: Record<string, string> = {}): void {
     for (const key of ENV_KEYS) delete process.env[key];
-    Object.assign(process.env, { [SPFLASH_DIR_ENV]: rig.toolDir, FAKE_SP_DEVICE: rig.device, FAKE_SP_USER_START: String(USER_START), FAKE_SP_RECORD: rig.record, ...extra });
+    Object.assign(process.env, { [SPFLASH_DIR_ENV]: rig.toolDir, FAKE_SP_DEVICE: rig.device, FAKE_SP_USER_START: String(USER_START), FAKE_SP_RECORD: rig.record, [PRELOADER_FILE_ENV]: rig.preloader, ...extra });
 }
 
 const readCb = (): DeviceReadCallbacks & { lines: string[]; percents: number[] } => {
@@ -107,6 +112,13 @@ const readCb = (): DeviceReadCallbacks & { lines: string[]; percents: number[] }
 };
 const prepCb = (): PrepareCallbacks => ({ log: () => undefined, stage: () => undefined, progress: () => undefined });
 const read = (rig: Rig, cb = readCb()) => readDeviceSystem(nodePlatform, { firmwareDir: rig.firmwareDir, manifests: [rig.manifest], backend: 'spflash' }, cb);
+/** A pin for some other model's preloader: this player has none, and nothing is fetched. */
+const OTHER_PRELOADER = { ...preloaderPin(), file: 'preloader_other.bin' };
+/** A read of a player for which no preloader is known (no override, no pin for its model). */
+const readWithoutPreloader = (rig: Rig, cb = readCb()) => {
+    delete process.env[PRELOADER_FILE_ENV];
+    return readDeviceSystem(nodePlatform, { firmwareDir: rig.firmwareDir, manifests: [rig.manifest], backend: 'spflash', preloaderPin: OTHER_PRELOADER }, cb);
+};
 const sessions = async (rig: Rig): Promise<string[]> => (await readFile(rig.record, 'utf8').catch(() => '')).split('\n').filter(Boolean).map((line) => line.replace(/ power=.*$/, ''));
 const sha = (data: Uint8Array) => createHash('sha256').update(data).digest('hex');
 async function deviceSystem(rig: Rig, device = rig.device): Promise<string> {
@@ -151,8 +163,8 @@ describe.skipIf(!available)('setting a player up through SP Flash Tool', () => {
         expect(cb.lines.some((l) => l.includes('reads this player at the partition table’s own addresses'))).toBe(true);
         expect(cb.percents.at(-1)).toBe(100);
         expect(cb.percents).toEqual([...cb.percents].sort((a, b) => a - b));
-        // One session: the player's own scatter loaded, an image list that loads nothing, read-backs only.
-        expect(await sessions(rig)).toEqual([`scatter=${SP_SCATTER_FILE} roms=list download=0 reads=1`]);
+        // One session: a scatter that names the preloader image and nothing else, read-backs only.
+        expect(await sessions(rig)).toEqual([`scatter=${SP_SCATTER_FILE} roms=auto download=0 reads=1`]);
         expect(await readdir(path.join(rig.firmwareDir, 'tmp'))).toEqual([]);
     });
 
@@ -377,19 +389,19 @@ describe.skipIf(!available)('setting a player up through SP Flash Tool', () => {
         it('falls back to the tool’s own search for images, then to no scatter, without involving the player', async () => {
             connect(rig, { FAKE_SP_REFUSE: 'rom-list' });
             const cb = readCb();
-            expect((await read(rig, cb)).state).toBe('stock');
+            expect((await readWithoutPreloader(rig, cb)).state).toBe('stock');
             expect(await sessions(rig)).toEqual([`scatter=${SP_SCATTER_FILE} roms=list download=0 reads=1`, `scatter=${SP_SCATTER_FILE} roms=auto download=0 reads=1`]);
             expect(cb.lines.some((l) => /stopped before it looked for the player.*trying again with the partition table loaded/.test(l))).toBe(true);
 
             await rm(rig.record);
             connect(rig, { FAKE_SP_REFUSE: 'rom-list,autoload-missing' });
-            expect((await read(rig)).state).toBe('stock');
+            expect((await readWithoutPreloader(rig)).state).toBe('stock');
             expect(await sessions(rig)).toEqual([`scatter=${SP_SCATTER_FILE} roms=list download=0 reads=1`, `scatter=${SP_SCATTER_FILE} roms=auto download=0 reads=1`, 'scatter=- roms=auto download=0 reads=1']);
         });
 
         it('says so when no shape is accepted', async () => {
             connect(rig, { FAKE_SP_REFUSE: 'rom-list,autoload-missing,no-scatter' });
-            await expect(read(rig)).rejects.toThrow(/could not read the player \(SP Flash Tool exit -2\)/);
+            await expect(readWithoutPreloader(rig)).rejects.toThrow(/could not read the player \(SP Flash Tool exit -2\)/);
             expect(await sessions(rig)).toHaveLength(3);
         });
 
@@ -397,6 +409,67 @@ describe.skipIf(!available)('setting a player up through SP Flash Tool', () => {
             connect(rig, { FAKE_SP_FAIL: 'connect' });
             await expect(read(rig)).rejects.toThrow(/could not read the player \(SP Flash Tool exit 1\).*not seen in time/s);
             expect(await sessions(rig)).toHaveLength(1);
+        });
+    });
+
+    describe('a player whose memory the tool must set up from its preloader image (every real Y2)', () => {
+        it('is read: the preloader image is loaded with the partition table, and nothing in the session writes it', async () => {
+            connect(rig, { FAKE_SP_NEED_PRELOADER: '1' });
+            const cb = readCb();
+            const before = await sha256File(rig.device);
+            expect((await read(rig, cb)).state).toBe('stock');
+            expect(await sessions(rig)).toEqual([`scatter=${SP_SCATTER_FILE} roms=auto download=0 reads=1`]);
+            expect(cb.lines.some((l) => l.includes(`Using the preloader at ${rig.preloader}`))).toBe(true);
+            expect(await sha256File(rig.device)).toBe(before);
+        });
+
+        it('falls back to the player’s own partition table with the preloader beside it', async () => {
+            // The first shape names one image; a tool that wants every downloadable image is given the stock table next.
+            connect(rig, { FAKE_SP_NEED_PRELOADER: '1', FAKE_SP_REFUSE: 'autoload-single' });
+            const cb = readCb();
+            expect((await read(rig, cb)).state).toBe('stock');
+            expect(await sessions(rig)).toHaveLength(2);
+            expect(cb.lines.some((l) => /trying again with the player’s own partition table and the preloader image loaded/.test(l))).toBe(true);
+        });
+
+        it('without a preloader: says the tool could not set up the player’s memory, and that nothing was changed', async () => {
+            connect(rig, { FAKE_SP_NEED_PRELOADER: '1' });
+            const cb = readCb();
+            await expect(readWithoutPreloader(rig, cb)).rejects.toThrow(/could not read the player \(SP Flash Tool exit 1\).*could not set up the player’s memory.*Nothing was read or written/s);
+            expect(cb.lines.some((l) => l.includes('no preloader is known for this player'))).toBe(true);
+            // The tool found the player, so no other shape is tried.
+            expect(await sessions(rig)).toHaveLength(1);
+        });
+
+        it('the check before a write loads the preloader too, and the write’s own table is back in place afterwards', async () => {
+            await prepared(rig);
+            const artifacts = await planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action: 'install' });
+            const sp = artifacts.spFlash!;
+            expect(sp.checkScatterText).toMatch(/partition_name: PRELOADER\n {2}file_name: preloader_eastaeon82_wet_kk\.bin\n {2}is_download: true/);
+            expect(sp.scatterText).toMatch(/partition_name: PRELOADER\n {2}file_name: NONE\n {2}is_download: false/);
+            connect(rig, { FAKE_SP_NEED_PRELOADER: '1' });
+            const stock = await deviceSystem(rig);
+            await rm(rig.record, { force: true });
+            const outcome = await executeWrite(nodePlatform, artifacts);
+            // The check session passed with the preloader loaded. The write session loads only ANDROID
+            // (nothing else may be marked for download), so this stand-in stops it before it writes.
+            // Whether the real tool does the same is what the next run on a player will show.
+            expect((await sessions(rig)).map((l) => l.replace(/^.* download=/, 'download='))).toEqual(['download=0 reads=3', 'download=1 reads=2']);
+            expect(outcome.verification.ok).toBe(false);
+            expect(outcome.verification.detail).toMatch(/stopped before it wrote anything.*could not set up the player’s memory/s);
+            expect(await deviceSystem(rig)).toBe(stock);
+            expect(await readFile(sp.scatterFile, 'utf8')).toBe(sp.scatterText);
+            expect(await readdir(path.dirname(sp.scatterFile))).not.toContain('preloader_eastaeon82_wet_kk.bin');
+            expect(await loadUnfinishedWrite(nodePlatform, rig.firmwareDir, artifacts.unitId)).toBeNull();
+        });
+
+        it('a write is refused when the table beside the image is not the planned one', async () => {
+            await prepared(rig);
+            const artifacts = await planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action: 'install', skipPlayerCheck: true });
+            const stock = await deviceSystem(rig);
+            await writeFile(artifacts.spFlash!.scatterFile, artifacts.spFlash!.scatterText!.replace('is_download: false', 'is_download: true'));
+            await expect(executeWrite(nodePlatform, artifacts)).rejects.toThrow(/not the one that was planned. Nothing was written/);
+            expect(await deviceSystem(rig)).toBe(stock);
         });
     });
 

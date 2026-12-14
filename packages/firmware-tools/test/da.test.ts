@@ -9,7 +9,7 @@ import { createServer, type Server } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { DA_DIR, DownloadAgentError, downloadAgentPin, ensureDownloadAgent, type DownloadAgentPin } from '../src/da.js';
+import { DA_DIR, DownloadAgentError, downloadAgentPin, ensureDownloadAgent, ensurePreloader, PRELOADER_DIR, PreloaderFetchError, preloaderPin, type DownloadAgentPin } from '../src/da.js';
 import { downloadFile, envOverrides, mtkArgv, nodePlatform } from '../src/node.js';
 import type { FirmwareOverrides, FirmwarePlatform } from '../src/platform.js';
 
@@ -139,6 +139,60 @@ describe('ensureDownloadAgent', () => {
         expect(await ensureDownloadAgent(withOverrides({ daFile: own, daFileUnchecked: true }), dir, (l) => warned.push(l), { pin })).toBe(own);
         expect(warned[0]).toMatch(/^warning: .*without checking its hash \(STUDIO_POCKET_DA_FILE_UNCHECKED=1\)/);
         await expect(ensureDownloadAgent(withOverrides({ daFile: path.join(dir, 'nope.bin'), daFileUnchecked: true }), dir, undefined, { pin })).rejects.toThrow(/STUDIO_POCKET_DA_FILE names .*nope\.bin, which is not a file/);
+        expect(requests).toEqual([]);
+    });
+});
+
+describe('ensurePreloader (SP Flash Tool only)', () => {
+    const name = preloaderPin().file;
+    const pinned = (urlPath: string, body: Buffer = BODY): DownloadAgentPin => ({ ...preloaderPin(), url: `${base}${urlPath}`, sha256: sha(body), sizeBytes: body.length });
+    const keptPreloader = (fw: string) => path.join(fw, ...PRELOADER_DIR, name);
+
+    it('pins the Y2 preloader in the community repository at the commit SP Flash Tool is fetched from', async () => {
+        const pin = preloaderPin();
+        expect(pin).toMatchObject({ file: 'preloader_eastaeon82_wet_kk.bin', sizeBytes: 120384, sha256: '76db3c87491449c78a35ef24432447e6d71b309db5bc8f53a6b5482029c44b0b' });
+        expect(pin.url).toBe(`https://raw.githubusercontent.com/y1-community/updater-ce-neo/${pin.upstreamCommit}/firmware/rom_y2/${pin.file}`);
+        // Every bundled Y2 manifest names its preloader image by the pinned name.
+        const manifests = new URL('../src/manifests/', import.meta.url);
+        for (const file of (await readdir(manifests)).filter((f) => f.endsWith('.json'))) {
+            const manifest = JSON.parse(await readFile(new URL(file, manifests), 'utf8')) as { partitions: Array<{ name: string; file: string | null }> };
+            expect(manifest.partitions.find((part) => part.name === 'PRELOADER')?.file, file).toBe(pin.file);
+        }
+    });
+
+    it('fetches the pinned file into tools/preloader/, keeps it, and makes no request the second time', async () => {
+        const lines: string[] = [];
+        const file = await ensurePreloader(none, dir, name, (l) => lines.push(l), { pin: pinned('/da.bin') });
+        expect(file).toBe(keptPreloader(dir));
+        expect(await readFile(file!)).toEqual(BODY);
+        expect(await readdir(path.dirname(file!))).toEqual([name]);
+        expect(lines.at(-1)).toMatch(/^Fetched the player's preloader file .*sha256 ok$/);
+        expect(await ensurePreloader(none, dir, name, undefined, { pin: pinned('/da.bin') })).toBe(file);
+        expect(requests).toEqual(['/da.bin']);
+    });
+
+    it('fetches nothing for a player whose preloader is not the pinned one', async () => {
+        const lines: string[] = [];
+        expect(await ensurePreloader(none, dir, 'preloader_other.bin', (l) => lines.push(l), { pin: pinned('/da.bin') })).toBeUndefined();
+        expect(await ensurePreloader(none, dir, null, undefined, { pin: pinned('/da.bin') })).toBeUndefined();
+        expect(lines[0]).toMatch(/no preloader is known for this player \(preloader_other\.bin\)/);
+        expect(requests).toEqual([]);
+    });
+
+    it('deletes a download with the wrong hash, and says nothing on the player was changed when it cannot be fetched', async () => {
+        const wrong = await ensurePreloader(none, dir, name, undefined, { pin: { ...pinned('/da.bin'), sha256: '0'.repeat(64) } }).catch((e: unknown) => e);
+        expect(wrong).toBeInstanceOf(PreloaderFetchError);
+        expect((wrong as Error).message).toMatch(/not the expected 0{64}, so it was deleted/);
+        const offline = await ensurePreloader(none, dir, name, undefined, { pin: pinned('/missing') }).catch((e: unknown) => e);
+        expect(offline).toBeInstanceOf(PreloaderFetchError);
+        expect((offline as Error).message).toMatch(/could not be downloaded.*Check that this computer is online.*Nothing on the player was changed/s);
+        expect(await readdir(path.join(dir, ...PRELOADER_DIR))).toEqual([]);
+    });
+
+    it('uses STUDIO_POCKET_PRELOADER_FILE as it is and never fetches', async () => {
+        const own = path.join(dir, 'my preloader.bin');
+        await writeFile(own, 'mine');
+        expect(await ensurePreloader(withOverrides({ preloaderFile: own }), dir, 'preloader_other.bin', undefined, { pin: pinned('/da.bin') })).toBe(own);
         expect(requests).toEqual([]);
     });
 });

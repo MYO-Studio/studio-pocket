@@ -5,7 +5,7 @@
 
 import { acceptApk, inspectApkFile } from './apk.js';
 import { ALREADY_RUNS_STUDIO_POCKET, identifyDeviceImage, type DeviceIdentity } from './device.js';
-import { DRAM_CONFIG_LINE, ensureDownloadAgent, PRELOADER_DETECTED_LINE, PreloaderNeededError, preloaderOverride, type DownloadAgentPin } from './da.js';
+import { DRAM_CONFIG_LINE, ensureDownloadAgent, ensurePreloader, PRELOADER_DETECTED_LINE, PreloaderNeededError, preloaderOverride, type DownloadAgentPin } from './da.js';
 import { debugfsQuery, e2fsck, ToolError } from './e2fs.js';
 import { InstallerError } from './errors.js';
 import { buildFlashPlan, checkCompatibility, type FlashPlan } from './flashplan.js';
@@ -18,7 +18,7 @@ import type { FirmwarePlatform, MtkPlan, RunResult, SpFlashPlan } from './platfo
 import { parseScatter } from './scatter.js';
 import {
     anchorMatches, androidOnlyScatter, contentUnitId, isContentUnit, lastSpFlashError, locateAnchor, parseSpFlashLine, sameAnchor, SP_FLASH_EXE,
-    SP_READ_UNIT, SP_SCATTER_FILE, SP_STARTUP_EXIT_CODES, SpFlashError, spFlashXml, spReadProgress, stockScatter,
+    SP_READ_UNIT, SP_SCATTER_FILE, SP_STARTUP_EXIT_CODES, preloaderFileName, readScatter, SpFlashError, spFlashXml, spReadProgress, stockScatter,
     type ContentAnchor, type FlashBackend, type SpReadItem, type SpSession,
 } from './spflash.js';
 import { prepareStock, StockError } from './stock.js';
@@ -285,6 +285,8 @@ export interface DeviceReadInputs {
     manifests: FirmwareManifest[];
     /** Tests only: the download agent's pin (a local server and a stand-in file). */
     daPin?: DownloadAgentPin;
+    /** Tests only: the preloader's pin, for reads through SP Flash Tool. */
+    preloaderPin?: DownloadAgentPin;
     /** The tool the player is read through; default mtkclient. 'spflash' is the person's own SP Flash Tool (Windows). */
     backend?: FlashBackend;
 }
@@ -417,7 +419,7 @@ export async function readDeviceSystem(p: FirmwarePlatform, inputs: DeviceReadIn
     await migrateFlatLayout(p, firmwareDir);
     await removeStaleReads(p, firmwareDir);
     const source: ReadSource = backend === 'spflash'
-        ? { backend, tool: await requireSpFlash(p), manifest: manifests[0]! }
+        ? { backend, tool: await requireSpFlash(p), manifest: manifests[0]!, preloaderFile: await spPreloader(p, firmwareDir, manifests[0]!, cb.log, inputs.preloaderPin) }
         : { backend, mtkFiles: await sessionFiles(p, firmwareDir, cb.log, inputs.daPin) };
     const tmp = p.join(firmwareDir, TMP_DIR, `read-${p.uniqueId()}`);
     await p.mkdirp(tmp);
@@ -447,7 +449,7 @@ async function sessionFiles(p: FirmwarePlatform, firmwareDir: string, log: (line
 /** What a read goes through: mtkclient with its session files, or the person's SP Flash Tool. */
 type ReadSource =
     | { backend: 'mtkclient'; mtkFiles: Pick<MtkPlan, 'daFile' | 'preloaderFile'> }
-    | { backend: 'spflash'; tool: SpFlashTool; manifest: FirmwareManifest };
+    | { backend: 'spflash'; tool: SpFlashTool; manifest: FirmwareManifest; preloaderFile?: string | undefined };
 
 async function readIntoUnit(p: FirmwarePlatform, firmwareDir: string, manifests: FirmwareManifest[], window: ReadWindow, tmp: string, source: ReadSource, cb: DeviceReadCallbacks): Promise<AnyDeviceReadReport> {
     const tmpWindow = p.join(tmp, WINDOW_IMAGE);
@@ -461,7 +463,7 @@ async function readIntoUnit(p: FirmwarePlatform, firmwareDir: string, manifests:
     let emmcCid: string | null = null;
     if (source.backend === 'spflash') {
         cb.log(`reading 0x${window.length.toString(16)} bytes from 0x${window.start.toString(16)} through SP Flash Tool (the partition table's ANDROID address, the partition, and some room after it)`);
-        const session = await runSpRead(p, source.tool, source.manifest, tmp, [{ start: window.start, length: window.length, file: tmpWindow }], onLine, cb.log);
+        const session = await runSpRead(p, source.tool, source.manifest, tmp, [{ start: window.start, length: window.length, file: tmpWindow }], onLine, cb.log, source.preloaderFile);
         lines = session.lines;
         const windowStat = await p.stat(tmpWindow);
         if (!session.completed || !windowStat.exists || windowStat.size < window.length) {
@@ -850,6 +852,8 @@ export interface WriteInputs {
      * confirm that the connected player is the one that was being written.
      */
     repairUnfinishedWrite?: boolean;
+    /** Tests only: the preloader's pin, for writes through SP Flash Tool. */
+    preloaderPin?: DownloadAgentPin;
 }
 
 /** SP Flash Tool writes: the two sessions and what the first one compares. */
@@ -860,6 +864,17 @@ export interface SpFlashWrite {
     write: SpFlashPlan;
     /** The scatter written beside the image: the player's own table with ANDROID as the only downloadable partition. */
     scatterFile: string;
+    /** That scatter's text. It is what `scatterFile` must hold whenever the write session runs. */
+    scatterText?: string;
+    /**
+     * The check session's own scatter, when a preloader is known for this player: the same table
+     * with the preloader named as well, so the tool can take the player's memory settings from it
+     * (readScatter). `scatterFile` holds this text only while the check session runs, with
+     * `preloaderFile` copied beside it as `preloaderName`; both are undone before the write.
+     */
+    checkScatterText?: string;
+    preloaderFile?: string;
+    preloaderName?: string;
     anchor: ContentAnchor;
     superblockFile: string;
     endFile: string;
@@ -1219,30 +1234,69 @@ function stoppedAtStartup(run: SpRun): boolean {
     return (SP_STARTUP_EXIT_CODES as readonly number[]).includes(code);
 }
 
+/** The player's preloader image for SP Flash Tool's memory set-up (./da.ts, ensurePreloader); undefined when none is known for this player. */
+async function spPreloader(p: FirmwarePlatform, firmwareDir: string, manifest: FirmwareManifest, log: (line: string) => void, pin?: DownloadAgentPin): Promise<string | undefined> {
+    return ensurePreloader(p, firmwareDir, preloaderFileName(manifest), log, pin ? { pin } : {});
+}
+
+/** Puts the preloader image into `dir` under the name the player's partition table gives it, where the tool looks for it. */
+async function placePreloader(p: FirmwarePlatform, preloaderFile: string, manifest: FirmwareManifest, dir: string): Promise<string> {
+    const name = preloaderFileName(manifest);
+    if (!name) throw new InstallerError('the partition table names no preloader image');
+    const dest = p.join(dir, name);
+    await p.copyFile(preloaderFile, dest);
+    return dest;
+}
+
 /**
  * A session that only reads, on a player nothing has been prepared for yet (the first read).
  *
- * Nobody has run this tool's console mode against a Y2 from here, and its source leaves one thing
- * open: what its closed library says when it is asked to load images that are not there. So the
- * session is tried in up to three shapes, most like the tool's own window first, and a later one
- * is only tried when the tool stopped at start-up, before it looked for a player (that costs a
- * second or two and nothing of the person's):
- *   1. the player's own scatter loaded, and an image list that loads nothing;
- *   2. the same scatter, and the tool's own search for images (the folder holds none);
- *   3. no scatter at all (the chip and the storage named in the configuration instead).
- * Once the tool looks for a player its result stands, whatever it is.
+ * The first run on a real Y2 (2026-12-14) showed what the tool needs: with the player's scatter
+ * loaded and no images it found the player and then stopped with S_DL_GET_DRAM_SETTING_FAIL
+ * (5054), because it takes the player's memory settings from the preloader image and none was
+ * loaded. So when a preloader is known (`preloaderFile`), the session is first tried with it:
+ *   1. a scatter in which the preloader is the only partition that names an image, with that
+ *      image beside it (the tool loads it by name; nothing in a read session writes it);
+ *   2. the player's own scatter with the preloader image beside it and no other image.
+ * Then the shapes from before, which load no preloader and are what a player gets for which
+ * none is known:
+ *   3. the player's own scatter, and an image list that loads nothing;
+ *   4. the same scatter, and the tool's own search for images (the folder holds none);
+ *   5. no scatter at all (the chip and the storage named in the configuration instead).
+ * A later shape is only tried when the tool stopped at start-up, before it looked for a player
+ * (that costs a second or two and nothing of the person's). Once the tool looks for a player its
+ * result stands, whatever it is.
  */
-async function runSpRead(p: FirmwarePlatform, tool: SpFlashTool, manifest: FirmwareManifest, dir: string, reads: SpReadItem[], onLine: ((progress: MtkProgress | null, line: string) => void) | undefined, log: (line: string) => void): Promise<SpRun> {
+async function runSpRead(p: FirmwarePlatform, tool: SpFlashTool, manifest: FirmwareManifest, dir: string, reads: SpReadItem[], onLine: ((progress: MtkProgress | null, line: string) => void) | undefined, log: (line: string) => void, preloaderFile?: string): Promise<SpRun> {
+    const base = { chip: manifest.platform.soc, daFile: tool.daFile, reads };
+    const shapes: Array<{ what: string; session: SpSession }> = [];
+    if (preloaderFile) {
+        const onlyDir = p.join(dir, 'table-preloader');
+        await p.mkdirp(onlyDir);
+        await placePreloader(p, preloaderFile, manifest, onlyDir);
+        const onlyScatter = p.join(onlyDir, SP_SCATTER_FILE);
+        try {
+            await p.writeText(onlyScatter, readScatter(manifest));
+        } catch (e) {
+            return asInstallerError(e);
+        }
+        shapes.push({ what: 'the partition table and the preloader image loaded', session: { ...base, scatterFile: onlyScatter } });
+        const stockDir = p.join(dir, 'table-stock');
+        await p.mkdirp(stockDir);
+        await placePreloader(p, preloaderFile, manifest, stockDir);
+        const stockWithPreloader = p.join(stockDir, SP_SCATTER_FILE);
+        await p.writeText(stockWithPreloader, stockScatter(manifest));
+        shapes.push({ what: 'the player’s own partition table and the preloader image loaded', session: { ...base, scatterFile: stockWithPreloader } });
+    }
     const tableDir = p.join(dir, 'table');
     await p.mkdirp(tableDir);
     const scatterFile = p.join(tableDir, SP_SCATTER_FILE);
     await p.writeText(scatterFile, stockScatter(manifest));
-    const base = { chip: manifest.platform.soc, daFile: tool.daFile, reads };
-    const shapes: Array<{ what: string; session: SpSession }> = [
+    shapes.push(
         { what: 'the partition table loaded and no images', session: { ...base, scatterFile, roms: 'none' } },
         { what: 'the partition table loaded', session: { ...base, scatterFile } },
         { what: 'no partition table', session: base },
-    ];
+    );
     const lines: string[] = [];
     let run: SpRun | null = null;
     for (const [at, shape] of shapes.entries()) {
@@ -1311,6 +1365,18 @@ async function planSpWrite(p: FirmwarePlatform, inputs: WriteInputs, unitId: str
         return asInstallerError(e);
     }
     await p.writeText(scatterFile, scatterText);
+    // The check session reads only, and loads the preloader for the player's memory settings (see runSpRead).
+    const preloaderFile = inputs.skipPlayerCheck || inputs.repairUnfinishedWrite ? undefined : await spPreloader(p, inputs.firmwareDir, src.manifest, () => undefined, inputs.preloaderPin);
+    const preloaderName = preloaderFile ? preloaderFileName(src.manifest) ?? undefined : undefined;
+    let checkScatterText: string | undefined;
+    if (preloaderFile && preloaderName) {
+        try {
+            checkScatterText = readScatter(src.manifest, p.basename(imagePath));
+        } catch (e) {
+            return asInstallerError(e);
+        }
+        await p.remove(p.join(p.dirname(imagePath), preloaderName)).catch(() => undefined);
+    }
 
     const id = `write-${inputs.action}-${Date.now().toString(36)}`;
     const session = { chip: src.manifest.platform.soc, daFile: tool.daFile, scatterFile };
@@ -1346,7 +1412,7 @@ async function planSpWrite(p: FirmwarePlatform, inputs: WriteInputs, unitId: str
     return {
         action: inputs.action, imagePath, imageSha256, imageSizeBytes, layout, unitUuid: a.uuid, firmwareVersion: src.firmwareVersion,
         plan: { id, dir, lines: [] }, backend: 'spflash',
-        spFlash: { check, write, scatterFile, anchor, superblockFile, endFile, anchorFile, checkLengths: checkReads.map((item) => item.length), writeLengths: reads.map((item) => item.length) },
+        spFlash: { check, write, scatterFile, scatterText, ...(checkScatterText && preloaderFile && preloaderName ? { checkScatterText, preloaderFile, preloaderName } : {}), anchor, superblockFile, endFile, anchorFile, checkLengths: checkReads.map((item) => item.length), writeLengths: reads.map((item) => item.length) },
         firmwareDir: inputs.firmwareDir, unitId, expectCid: null, verify, probeFile: anchorFile, headFile, tailFile, ...(fullFile ? { fullFile } : {}), checklist,
     };
 }
@@ -1398,7 +1464,23 @@ async function executeSpWrite(p: FirmwarePlatform, a: WriteArtifacts, onMtk?: (p
     try {
         if (sp.check) {
             onSession?.('check');
-            const check = await runSpSession(p, sp.check, sp.checkLengths, onMtk);
+            // The check session's scatter also names the preloader, which the tool needs for the
+            // player's memory settings. It is put back to the write's scatter before anything else
+            // happens, whatever the session did: a write session must never find the other one.
+            const placed = sp.checkScatterText && sp.preloaderFile && sp.preloaderName && sp.scatterText ? p.join(p.dirname(sp.scatterFile), sp.preloaderName) : null;
+            let check: SpRun;
+            try {
+                if (placed) {
+                    await p.copyFile(sp.preloaderFile!, placed);
+                    await p.writeText(sp.scatterFile, sp.checkScatterText!);
+                }
+                check = await runSpSession(p, sp.check, sp.checkLengths, onMtk);
+            } finally {
+                if (placed) {
+                    await p.writeText(sp.scatterFile, sp.scatterText!);
+                    await p.remove(placed).catch(() => undefined);
+                }
+            }
             lines.push(...check.lines);
             if (check.cancelled) throw new ToolError('cancelled');
             if (stoppedAtStartup(check)) {
@@ -1413,6 +1495,9 @@ async function executeSpWrite(p: FirmwarePlatform, a: WriteArtifacts, onMtk?: (p
                 throw new UnfinishedWriteError(`The software on the connected player could not be recognised (${problem}), and the last write to this player did not finish, which can leave it like this. Nothing was written this time. If the connected player is the one that was being written, it can be written again without this check.`, a.unitId);
             }
             if (problem) throw new WrongPlayerError(`The connected player does not carry the software this image was made for: ${problem}. Nothing was written. Connect the player that was read, or read this one first.`, a.unitId, null);
+        }
+        if (sp.scatterText !== undefined && (await p.readText(sp.scatterFile)) !== sp.scatterText) {
+            throw new InstallerError('the partition table prepared for the write is not the one that was planned. Nothing was written. Start the write again.');
         }
         // Read-backs of an earlier attempt must never stand in for this one's.
         for (const file of [a.headFile, a.tailFile, ...(a.fullFile ? [a.fullFile] : [])]) await p.remove(file).catch(() => undefined);

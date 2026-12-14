@@ -13,7 +13,7 @@ import { spFlashLayoutProblems, spFlashWindowForManifest, type DeviceLayout } fr
 import { parseManifest } from '../src/manifest.js';
 import { findTool, nodePlatform } from '../src/node.js';
 import {
-    androidOnlyScatter, assertToolPath, contentUnitId, explainSpFlashError, isContentUnit, lastSpFlashError, noSpFlashEvidence, noteSpFlashLine,
+    androidOnlyScatter, assertToolPath, contentUnitId, preloaderFileName, readScatter, explainSpFlashError, isContentUnit, lastSpFlashError, noSpFlashEvidence, noteSpFlashLine,
     parseSpFlashLine, parseStatFirstBlock, SP_COMPLETE_LINE, SP_DOWNLOAD_OK_LINE, SP_GENERAL_DONE_LINE, SpFlashError, spFlashLineText, spFlashXml,
     spHex, spReadProgress, stockScatter, type SpSession,
 } from '../src/spflash.js';
@@ -141,6 +141,32 @@ describe('the scatter files', () => {
     });
 });
 
+describe('the scatter for sessions that only read', () => {
+    const names = (text: string) => text.split('- partition_index:').slice(1).filter((b) => /is_download: true/.test(b)).map((b) => `${b.match(/partition_name: (\S+)/)![1]}=${b.match(/file_name: (\S+)/)![1]}`);
+
+    it('names the preloader image, which the tool takes the player’s memory settings from, and nothing else', () => {
+        expect(preloaderFileName(manifest)).toBe('preloader_eastaeon82_wet_kk.bin');
+        expect(names(readScatter(manifest))).toEqual(['PRELOADER=preloader_eastaeon82_wet_kk.bin']);
+    });
+
+    it('names the system image as well for the check before a write', () => {
+        expect(names(readScatter(manifest, 'system.studiopocket.img'))).toEqual(['PRELOADER=preloader_eastaeon82_wet_kk.bin', 'ANDROID=system.studiopocket.img']);
+        expect(() => readScatter(manifest, '..\\system.img')).toThrow(SpFlashError);
+    });
+
+    it('changes no address, size, region or type, and is never what a write uses', () => {
+        const strip = (text: string) => text.split('\n').filter((line) => !/^\s*(file_name|is_download):/.test(line)).join('\n');
+        expect(strip(readScatter(manifest, 'system.img'))).toBe(strip(stockScatter(manifest)));
+        expect(names(androidOnlyScatter(manifest, 'system.img'))).toEqual(['ANDROID=system.img']);
+    });
+
+    it('is refused for a table that names no preloader image', () => {
+        const without = { ...manifest, partitions: manifest.partitions.map((part) => (part.name === 'PRELOADER' ? { ...part, file: null } : part)) };
+        expect(preloaderFileName(without)).toBeNull();
+        expect(() => readScatter(without)).toThrow(/names no preloader image/);
+    });
+});
+
 describe('the tool’s output', () => {
     it('drops the tool’s decoration, tight or spaced', () => {
         expect(spFlashLineText(toolLine(SP_COMPLETE_LINE))).toBe(SP_COMPLETE_LINE);
@@ -175,6 +201,7 @@ describe('the tool’s output', () => {
         expect(explainSpFlashError('S_COM_PORT_OPEN_FAIL (1013)')).toMatch(/port could not be opened/);
         expect(explainSpFlashError('PMT changed for the ROM; it must be downloaded.')).toMatch(/partition table.*Nothing was written/);
         expect(explainSpFlashError('Invalid xml file')).toMatch(/console_mode\.xsd/);
+        expect(explainSpFlashError('Exception: err_code[5054], err_msg[ERROR : S_DL_GET_DRAM_SETTING_FAIL (5054)]')).toMatch(/could not set up the player’s memory.*Nothing was read or written/);
         expect(explainSpFlashError('something else')).toBeNull();
         expect(lastSpFlashError([toolLine('Scanning USB port...'), line, toolLine('bye')])).toMatch(/not seen in time.*S_TIMEOUT\(1042\)/);
         expect(lastSpFlashError([toolLine('Scanning USB port...')])).toBe('Scanning USB port...');
