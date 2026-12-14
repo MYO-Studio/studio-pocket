@@ -497,9 +497,11 @@ async function readIntoUnit(p: FirmwarePlatform, firmwareDir: string, manifests:
         }
         layout.addressSpace = 'spflash-user';
         layout.addressShift = layout.android.start - tableStart;
-        layout.method = 'read-only SP Flash Tool read-back (region EMMC_USER); addresses are the tool\'s read-back addresses, which for a kept layout are the scatter\'s physical_start_addr; end marker = next partition superblock';
+        layout.method = 'read-only SP Flash Tool read-back (region EMMC_USER); addresses are the tool\'s read-back addresses, which for a kept layout are the scatter\'s linear_start_addr (a real Y2) or physical_start_addr; end marker = next partition superblock';
         cb.log(layout.addressShift === 0
             ? 'SP Flash Tool reads this player at the partition table’s own addresses'
+            : layout.addressShift === most
+            ? `SP Flash Tool reads this player at the scatter’s linear addresses (0x${most.toString(16)} after the partition table’s)`
             : `SP Flash Tool found the system partition 0x${Math.abs(layout.addressShift).toString(16)} bytes ${layout.addressShift > 0 ? 'after' : 'before'} the partition table’s address`);
     } else {
         layout = await measureLayout(p, tmpWindow, window.start);

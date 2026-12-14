@@ -246,6 +246,22 @@ describe.skipIf(!available)('setting a player up through SP Flash Tool', () => {
         expect((await sessions(rig)).at(-1)).toBe(`scatter=${SP_SCATTER_FILE} roms=auto download=1 reads=3`);
     });
 
+    it('a real Y2: the tool reads back at the scatter’s linear addresses, and the player is read, written and verified there', async () => {
+        // Measured on a Y2 on 2026-12-14: the system partition answers linearAddressOffset after the table's address.
+        connect(rig, { FAKE_SP_SHIFT: String(OFFSET) });
+        const cb = readCb();
+        const report = await read(rig, cb);
+        expect(report.layout).toMatchObject({ addressSpace: 'spflash-user', addressShift: OFFSET, trustedForWrite: true, android: { start: 0x100000 + OFFSET } });
+        expect(cb.lines.some((l) => l.includes('reads this player at the scatter’s linear addresses (0x400000 after the partition table’s)'))).toBe(true);
+        await prepareInstallFromDevice(nodePlatform, { firmwareDir: rig.firmwareDir, apk: rig.apk }, prepCb());
+        const stock = await deviceSystem(rig);
+        const artifacts = await planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action: 'install' });
+        const outcome = await executeWrite(nodePlatform, artifacts);
+        expect(outcome).toMatchObject({ code: 0, wroteData: true, written: 'yes', verification: { ok: true, head: 'match', tail: 'match' } });
+        expect(await deviceSystem(rig)).not.toBe(stock);
+        expect(await deviceSystem(rig)).toBe(await sha256File(artifacts.imagePath));
+    });
+
     describe('a player whose system partition is not at the partition table’s address', () => {
         const SHIFT = 0x80000;
 
@@ -277,7 +293,7 @@ describe.skipIf(!available)('setting a player up through SP Flash Tool', () => {
             report.layout.android.start += SHIFT;
             report.layout.android.end += SHIFT;
             await writeFile(file, JSON.stringify(report));
-            await expect(planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action: 'restore' })).rejects.toThrow(/only supported where the two agree/);
+            await expect(planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action: 'restore' })).rejects.toThrow(/only supported where it is at the table’s address or its linear address \(0x500000\)/);
         });
     });
 

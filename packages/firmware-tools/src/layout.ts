@@ -55,7 +55,8 @@ export function windowForManifest(manifest: FirmwareManifest): ReadWindow {
  * offset), and the tested Y2's partition sits 0x880000 before the scatter's linear address, which
  * would put it that far before the table's address if the tool counts from the user area and the
  * player's table differs from the scatter. A read that finds the partition anywhere but at the
- * table's address is reported with its numbers and nothing is kept (spFlashLayoutProblems).
+ * table's address or the scatter's linear address (where a real Y2's is) is reported with its
+ * numbers and nothing is kept (spFlashLayoutProblems).
  */
 export function spFlashWindowForManifest(manifest: FirmwareManifest): ReadWindow {
     const android = targetPartition(manifest);
@@ -73,21 +74,29 @@ export const addressSpaceOf = (layout: Pick<DeviceLayout, 'addressSpace'>): Addr
 /**
  * Why a layout measured through SP Flash Tool cannot be written through it (empty when it can).
  * The tool writes ANDROID where the player's partition table says, so the read must have found
- * a filesystem that fills the partition, with the next partition right behind it, exactly at the
- * table's address. A partition found anywhere else (DeviceLayout.addressShift other than 0) means
- * either that the tool counts its read addresses differently from its scatter, or that the
- * player's table is not the scatter's. Nothing in a read can tell those apart well enough to
- * write by, so such a player is refused until its numbers have been looked at.
+ * a filesystem that fills the partition, with the next partition right behind it, at one of the
+ * two addresses the scatter gives that partition:
+ *
+ * - its linear_start_addr (the table's address plus the manifest's linearAddressOffset). This is
+ *   what SP Flash Tool v5.1904 does on a real Y2 (measured 2026-12-14, stock 3.2.0: the system
+ *   partition was read back at 0x6580000, the table says 0x5180000, the offset is 0x1400000):
+ *   its read-back counts the way the scatter's linear column does.
+ * - its physical_start_addr (shift 0), what the tool's source suggested before any player was read.
+ *
+ * A partition found anywhere else means the player's table is not the scatter's, or the tool
+ * counts in a way nobody has seen; such a player is refused and its numbers reported. The
+ * read-backs of a later write use the measured address, whichever of the two it was.
  */
 export function spFlashLayoutProblems(layout: DeviceLayout, manifest: FirmwareManifest): string[] {
     const android = targetPartition(manifest);
     const start = Number.parseInt(android.physicalStart, 16);
     const size = Number.parseInt(android.size, 16);
+    const linear = Number.parseInt(manifest.linearAddressOffset, 16);
     const toHex = (n: number) => `0x${n.toString(16)}`;
     const problems: string[] = [];
     if (addressSpaceOf(layout) !== 'spflash-user') problems.push('the layout was not measured through SP Flash Tool');
     const shift = layout.android.start - start;
-    if (shift !== 0) problems.push(`the system partition was found at ${toHex(layout.android.start)}, ${toHex(Math.abs(shift))} ${shift > 0 ? 'after' : 'before'} the partition table’s address (${toHex(start)}); writing through SP Flash Tool is only supported where the two agree`);
+    if (shift !== 0 && shift !== linear) problems.push(`the system partition was found at ${toHex(layout.android.start)}, ${toHex(Math.abs(shift))} ${shift > 0 ? 'after' : 'before'} the partition table’s address (${toHex(start)}); writing through SP Flash Tool is only supported where it is at the table’s address or its linear address (${toHex(start + linear)})`);
     if (layout.android.size !== size) problems.push(`the system filesystem is ${toHex(layout.android.size)} bytes, the partition is ${toHex(size)}`);
     if (!layout.endMarker) problems.push('the partition after the system partition was not found where it should start');
     return problems;

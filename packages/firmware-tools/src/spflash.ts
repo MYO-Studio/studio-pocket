@@ -21,14 +21,15 @@ import type { FirmwarePlatform } from './platform.js';
  *
  * How it differs from the mtkclient path (./mtk.ts), and why:
  *
- * - Addresses. The tool's read-back takes an address and a region (EMMC_USER), which should be
- *   what the stock scatter calls physical_start_addr. mtkclient's legacy addresses for the same
- *   bytes are 0xB80000 higher on the tested Y2 (the boot regions in front of the user area).
- *   Nobody has measured SP Flash Tool's on a Y2 yet, so the read measures it: it looks for the
- *   system partition on both sides of the table's address and records how far off it was (the
- *   "address shift"). Only a player read exactly at the table's address (shift 0) is kept and
- *   written; any other is reported with its numbers. A layout always says which tool's addresses
- *   it is in and is never used with the other tool (./layout.ts).
+ * - Addresses. The tool's read-back takes an address and a region (EMMC_USER). On a real Y2
+ *   (measured 2026-12-14) that address counts the way the scatter's linear_start_addr does:
+ *   the system partition answers at the table's address plus the manifest's linearAddressOffset
+ *   (0x6580000 against 0x5180000). mtkclient's legacy addresses for the same bytes are 0xB80000
+ *   above the table's. The read still measures it every time: it looks for the system partition
+ *   on both sides of the table's address and records how far off it was (the "address shift").
+ *   Only a player read at the scatter's linear or physical address is kept and written, and the
+ *   write's read-backs use the measured address; any other is reported with its numbers. A layout
+ *   always says which tool's addresses it is in and is never used with the other tool (./layout.ts).
  * - Writing. The tool writes by its scatter file, in Download Only mode, and first compares
  *   the scatter with the partition table on the player (it refuses when they differ). So the
  *   engine writes a scatter in which ANDROID is the only downloadable partition. Where the

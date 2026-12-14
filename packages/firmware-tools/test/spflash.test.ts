@@ -307,8 +307,11 @@ describe('layouts measured through SP Flash Tool', () => {
         }
     });
 
-    it('accepts only the table’s own address', () => {
+    it('accepts the scatter’s two addresses for the partition: linear (measured on a Y2) and physical', () => {
+        expect(spFlashLayoutProblems(layout(0x1400000), manifest)).toEqual([]);
         expect(spFlashLayoutProblems(layout(0), manifest)).toEqual([]);
+        expect(spFlashLayoutProblems(layout(0x1400000 - 512), manifest)).toHaveLength(1);
+        expect(spFlashLayoutProblems(layout(-0x1400000), manifest)).toHaveLength(1);
     });
 
     it('refuses everything else, with the numbers', () => {
