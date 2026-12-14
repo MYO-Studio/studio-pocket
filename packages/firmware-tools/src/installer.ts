@@ -17,7 +17,7 @@ import { patchSystemImage, quoteHostPath, TARGET_APK } from './patch.js';
 import type { FirmwarePlatform, MtkPlan, RunResult, SpFlashPlan } from './platform.js';
 import { parseScatter } from './scatter.js';
 import {
-    anchorMatches, androidOnlyScatter, contentUnitId, isContentUnit, lastSpFlashError, locateAnchor, parseSpFlashLine, sameAnchor, SP_FLASH_EXE,
+    anchorMatches, androidOnlyScatter, contentUnitId, parsePmtChange, withPlayerPartitionSize, type PmtChange, isContentUnit, lastSpFlashError, locateAnchor, parseSpFlashLine, sameAnchor, SP_FLASH_EXE,
     SP_READ_UNIT, SP_SCATTER_FILE, SP_STARTUP_EXIT_CODES, preloaderFileName, readScatter, SpFlashError, spFlashXml, spReadProgress, stockScatter,
     type ContentAnchor, type FlashBackend, type SpReadItem, type SpSession,
 } from './spflash.js';
@@ -1362,7 +1362,7 @@ async function planSpWrite(p: FirmwarePlatform, inputs: WriteInputs, unitId: str
     const scatterFile = p.join(p.dirname(imagePath), SP_SCATTER_FILE);
     let scatterText: string;
     try {
-        scatterText = androidOnlyScatter(src.manifest, p.basename(imagePath));
+        scatterText = await withKnownTableSizes(p, dir, androidOnlyScatter(src.manifest, p.basename(imagePath)));
     } catch (e) {
         return asInstallerError(e);
     }
@@ -1452,6 +1452,39 @@ async function checkConnectedPlayer(p: FirmwarePlatform, a: WriteArtifacts, sp: 
  * writes without the check: an interrupted write can leave the filesystem the check reads
  * unreadable, and it must not lock the player out of the write that repairs it.
  */
+/** In a player's device folder: the sizes this player's own partition table gave for partitions the scatter leaves open, learnt from a refused write. */
+const SP_TABLE_SIZES_FILE = 'player-table-sizes.json';
+
+/** The scatter adjusted to the player's table, when the tool's lines say it refused over a size the scatter leaves open (withPlayerPartitionSize). */
+function playerTableFix(scatter: string, lines: string[]): { scatter: string; change: PmtChange } | null {
+    for (const line of lines) {
+        const change = parsePmtChange(line);
+        if (!change) continue;
+        const fixed = withPlayerPartitionSize(scatter, change);
+        return fixed ? { scatter: fixed, change } : null;
+    }
+    return null;
+}
+
+/** A scatter with the sizes learnt from an earlier refused write on this computer, where they still apply; otherwise as given. */
+async function withKnownTableSizes(p: FirmwarePlatform, dir: string, scatter: string): Promise<string> {
+    try {
+        const file = p.join(dir, SP_TABLE_SIZES_FILE);
+        if (!(await p.stat(file)).exists) return scatter;
+        const known = JSON.parse(await p.readText(file)) as Record<string, unknown>;
+        let out = scatter;
+        for (const [name, size] of Object.entries(known)) {
+            if (typeof size !== 'string' || !/^0x[0-9a-f]+$/i.test(size)) continue;
+            const start = Number.parseInt(new RegExp(`partition_name: ${name.replace(/[^A-Za-z0-9_]/g, '')}\\n(?:  .*\\n)*?  linear_start_addr: (\\S+)`).exec(out)?.[1] ?? '', 16);
+            if (!Number.isFinite(start)) continue;
+            out = withPlayerPartitionSize(out, { name, playerStart: start, scatterStart: start, playerSize: Number.parseInt(size, 16), scatterSize: 0 }) ?? out;
+        }
+        return out;
+    } catch {
+        return scatter;
+    }
+}
+
 async function executeSpWrite(p: FirmwarePlatform, a: WriteArtifacts, onMtk?: (progress: MtkProgress | null, line: string) => void, onSession?: (session: WriteSession) => void): Promise<WriteOutcome> {
     const sp = a.spFlash;
     if (!sp) throw new InstallerError('this write was not planned for SP Flash Tool');
@@ -1505,8 +1538,24 @@ async function executeSpWrite(p: FirmwarePlatform, a: WriteArtifacts, onMtk?: (p
         for (const file of [a.headFile, a.tailFile, ...(a.fullFile ? [a.fullFile] : [])]) await p.remove(file).catch(() => undefined);
         await p.writeText(unfinishedFile, JSON.stringify({ at: new Date().toISOString(), action: a.action, imageSha256: a.imageSha256 } satisfies UnfinishedWrite, null, 2) + '\n');
         onSession?.('write');
-        const write = await runSpSession(p, sp.write, sp.writeLengths, onMtk);
+        let write = await runSpSession(p, sp.write, sp.writeLengths, onMtk);
         lines.push(...write.lines);
+        // The tool refused because the player's table gives a partition a size the scatter leaves
+        // open (FAT): nothing was written. The scatter is given the player's own figure and the
+        // write is started once more; the player has to be restarted for it, as for any session.
+        const adjusted = sp.scatterText !== undefined && !write.cancelled && !write.result.spFlash?.wroteData ? playerTableFix(sp.scatterText, write.lines) : null;
+        if (adjusted) {
+            const note = `SP Flash Tool refused to write because this player’s partition table gives ${adjusted.change.name} the size 0x${adjusted.change.playerSize.toString(16)} where the scatter leaves it open. Nothing was written. Trying once more with the player’s own figure: restart the player again.`;
+            lines.push(note);
+            onMtk?.(null, note);
+            await p.writeText(sp.scatterFile, adjusted.scatter);
+            sp.scatterText = adjusted.scatter;
+            await p.writeText(p.join(unitDir(p, a.firmwareDir, a.unitId), DEVICE_DIR, SP_TABLE_SIZES_FILE), JSON.stringify({ [adjusted.change.name]: `0x${adjusted.change.playerSize.toString(16)}` }, null, 2) + '\n').catch(() => undefined);
+            for (const file of [a.headFile, a.tailFile, ...(a.fullFile ? [a.fullFile] : [])]) await p.remove(file).catch(() => undefined);
+            onSession?.('write');
+            write = await runSpSession(p, sp.write, sp.writeLengths, onMtk);
+            lines.push(...write.lines);
+        }
         code = write.result.code;
         cancelled = write.cancelled;
         const seen = write.result.spFlash;

@@ -13,7 +13,7 @@ import { spFlashLayoutProblems, spFlashWindowForManifest, type DeviceLayout } fr
 import { parseManifest } from '../src/manifest.js';
 import { findTool, nodePlatform } from '../src/node.js';
 import {
-    androidOnlyScatter, assertToolPath, contentUnitId, preloaderFileName, readScatter, explainSpFlashError, isContentUnit, lastSpFlashError, noSpFlashEvidence, noteSpFlashLine,
+    androidOnlyScatter, assertToolPath, contentUnitId, parsePmtChange, preloaderFileName, readScatter, withPlayerPartitionSize, explainSpFlashError, isContentUnit, lastSpFlashError, noSpFlashEvidence, noteSpFlashLine,
     parseSpFlashLine, parseStatFirstBlock, SP_COMPLETE_LINE, SP_DOWNLOAD_OK_LINE, SP_GENERAL_DONE_LINE, SpFlashError, spFlashLineText, spFlashXml,
     spHex, spReadProgress, stockScatter, type SpSession,
 } from '../src/spflash.js';
@@ -164,6 +164,36 @@ describe('the scatter for sessions that only read', () => {
         const without = { ...manifest, partitions: manifest.partitions.map((part) => (part.name === 'PRELOADER' ? { ...part, file: null } : part)) };
         expect(preloaderFileName(without)).toBeNull();
         expect(() => readScatter(without)).toThrow(/names no preloader image/);
+    });
+});
+
+describe('a player whose table gives a size the scatter leaves open', () => {
+    // The tool's own line from a Y2 on 2026-12-14.
+    const LINE = '12/14/2026 21:30:40.123 FlashTool[1][2][D]: APCore::DLOnlyCommand::CheckPMTLayoutChange(): PMT changed for <FAT>: addr<0x73780000>-->addr<0x73780000>, len<0x15dc00000>-->len<0x0>(..\\..\\flashtool\\Cmd\\DLOnlyCommand.cpp,109)';
+    const scatter = androidOnlyScatter(manifest, 'system.img');
+    const change = parsePmtChange(LINE)!;
+
+    it('reads the tool’s line', () => {
+        expect(change).toEqual({ name: 'FAT', playerStart: 0x73780000, scatterStart: 0x73780000, playerSize: 0x15dc00000, scatterSize: 0 });
+        expect(parsePmtChange('Exception: err_code[8502], err_msg[PMT changed for the ROM; it must be downloaded.]')).toBeNull();
+    });
+
+    it('gives that one partition the player’s size and changes nothing else', () => {
+        const fixed = withPlayerPartitionSize(scatter, change)!;
+        expect(fixed.replace('partition_size: 0x15dc00000', 'partition_size: 0x0')).toBe(scatter);
+        expect(fixed.match(/is_download: true/g)).toHaveLength(1);
+    });
+
+    it('refuses every other difference', () => {
+        expect(withPlayerPartitionSize(scatter, { ...change, playerStart: 0x73700000 })).toBeNull();          // it starts elsewhere on the player
+        expect(withPlayerPartitionSize(scatter, { ...change, scatterStart: 0x1, playerStart: 0x1 })).toBeNull(); // not the scatter's address
+        expect(withPlayerPartitionSize(scatter, { ...change, playerSize: 0x15dc00001 })).toBeNull();
+        expect(withPlayerPartitionSize(scatter, { ...change, playerSize: 0 })).toBeNull();
+        expect(withPlayerPartitionSize(scatter, { ...change, name: 'NOPE' })).toBeNull();
+        // A partition whose size the scatter states, and the one that is written.
+        expect(withPlayerPartitionSize(scatter, { name: 'CACHE', playerStart: 0x39980000, scatterStart: 0x39980000, playerSize: 0x8000000, scatterSize: 0x7e00000 })).toBeNull();
+        expect(withPlayerPartitionSize(scatter, { name: 'CACHE', playerStart: 0x39980000, scatterStart: 0x39980000, playerSize: 0x8000000, scatterSize: 0 })).toBeNull();
+        expect(withPlayerPartitionSize(scatter, { name: 'ANDROID', playerStart: 0x6580000, scatterStart: 0x6580000, playerSize: 0x33400000, scatterSize: 0 })).toBeNull();
     });
 });
 

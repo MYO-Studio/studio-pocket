@@ -14,7 +14,7 @@
 # FAKE_SP_USER_START  where the user area starts in that file (hex or decimal; default 0)
 # FAKE_SP_SHIFT       the tool's read-back address minus the scatter's physical address (default 0):
 #                     a read at A returns the user area's bytes at A - shift; below the shift it reads zeros
-# FAKE_SP_PMT         "NAME:start:size" (hex): the partition table "on the player" for that one
+# FAKE_SP_PMT         "NAME:start:size" (hex, start as linear_start_addr): the partition table "on the player" for that one
 #                     partition; a download whose scatter says otherwise is refused, as the tool does
 # FAKE_SP_REFUSE      comma list of session shapes the tool's start-up refuses with exit -3:
 #                     rom-list (a scatter with an image list), autoload-missing (a scatter, no list,
@@ -166,9 +166,10 @@ if download:
     if pmt:
         name, start, size = pmt.split(':')
         for p in parts:
-            if p['partition_name'] == name and (int(p['physical_start_addr'], 16) != int(start, 16) or int(p['partition_size'], 16) != int(size, 16)):
-                say('PMT changed for the ROM; it must be downloaded.', 'DLOnlyCommand::CheckPMTLayoutChange', 'DLOnlyCommand.cpp', 58)
-                say('Exception: err_code[8502], err_msg[The ROM must be selected.]', line=186); leave(1)
+            # As the tool does: addresses count as linear_start_addr, and its log names the partition and both sets of numbers.
+            if p['partition_name'] == name and (int(p['linear_start_addr'], 16) != int(start, 16) or int(p['partition_size'], 16) != int(size, 16)):
+                say('PMT changed for <%s>: addr<0x%x>-->addr<0x%x>, len<0x%x>-->len<0x%x>' % (name, int(start, 16), int(p['linear_start_addr'], 16), int(size, 16), int(p['partition_size'], 16)), 'APCore::DLOnlyCommand::CheckPMTLayoutChange', 'DLOnlyCommand.cpp', 109)
+                say('Exception: err_code[8502], err_msg[PMT changed for the ROM; it must be downloaded.]', line=186); leave(1)
     say('executing DADownloadAll...', 'DADownloadAll::exec', 'DADownloadAll.cpp', 51)
     say('Downloading images...', 'BromDownloadArg::cb_download_flash_init', 'BromDownloadArg.cpp', 124)
     with open(device, 'r+b') as dev:

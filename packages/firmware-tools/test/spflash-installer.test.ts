@@ -17,7 +17,7 @@ import type { FirmwareManifest } from '../src/manifest.js';
 import type { MtkProgress } from '../src/mtk.js';
 import type { FirmwarePlatform } from '../src/platform.js';
 import { debugfsScript, findSpFlash, findTool, loadManifest, locateE2fsTools, nodePlatform, run, runSpFlash, sha256File, SPFLASH_DIR_ENV, SPFLASH_LOG_DIR_ENV } from '../src/node.js';
-import { isContentUnit, SP_FLASH_DA, SP_FLASH_EXE, SP_FLASH_SCHEMA, SP_SCATTER_FILE, spFlashXml } from '../src/spflash.js';
+import { androidOnlyScatter, isContentUnit, SP_FLASH_DA, SP_FLASH_EXE, SP_FLASH_SCHEMA, SP_SCATTER_FILE, spFlashXml } from '../src/spflash.js';
 import { currentUnit, readUnit } from '../src/units.js';
 import { fixture } from './fake-apk.js';
 
@@ -500,6 +500,32 @@ describe.skipIf(!available)('setting a player up through SP Flash Tool', () => {
             expect(outcome).toMatchObject({ written: 'no', wroteData: false });
             expect(await deviceSystem(rig)).toBe(before);
             expect(await loadUnfinishedWrite(nodePlatform, rig.firmwareDir, (await currentUnit(nodePlatform, rig.firmwareDir))!)).toBeNull();
+        });
+
+        it('a real Y2: the player’s table gives the music storage its real size; the scatter is given it and the write goes through on the second start', async () => {
+            await prepared(rig);
+            const stock = await deviceSystem(rig);
+            // FAT starts where the scatter says (0x72380000 + the linear offset) and is 0x15dc00000 long on the player; the scatter says 0x0.
+            connect(rig, { FAKE_SP_PMT: `FAT:0x${(0x72380000 + OFFSET).toString(16)}:0x15dc00000` });
+            const artifacts = await planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action: 'install' });
+            expect(artifacts.spFlash!.scatterText).toMatch(/partition_name: FAT\n(?: {2}.*\n)*? {2}partition_size: 0x0\n/);
+            const said: string[] = [];
+            const announced: string[] = [];
+            const outcome = await executeWrite(nodePlatform, artifacts, (_p, line) => { said.push(line); }, (session) => { announced.push(session); });
+            expect(announced).toEqual(['check', 'write', 'write']);
+            expect(said.some((l) => /gives FAT the size 0x15dc00000 where the scatter leaves it open\. Nothing was written/.test(l))).toBe(true);
+            expect(outcome).toMatchObject({ code: 0, written: 'yes', verification: { ok: true } });
+            expect(await deviceSystem(rig)).not.toBe(stock);
+            const scatter = await readFile(artifacts.spFlash!.scatterFile, 'utf8');
+            expect(scatter).toMatch(/partition_name: FAT\n(?: {2}.*\n)*? {2}partition_size: 0x15dc00000\n/);
+            expect(scatter.match(/is_download: true/g)).toHaveLength(1);
+            expect(scatter.replace('partition_size: 0x15dc00000', 'partition_size: 0x0')).toBe(androidOnlyScatter(rig.manifest, path.basename(artifacts.imagePath)));
+            // The next write on this computer starts with the player's figure: no refused first try.
+            const again = await planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action: 'restore' });
+            expect(again.spFlash!.scatterText).toMatch(/partition_size: 0x15dc00000\n/);
+            const second: string[] = [];
+            expect((await executeWrite(nodePlatform, again, undefined, (session) => { second.push(session); })).verification.ok).toBe(true);
+            expect(second).toEqual(['check', 'write']);
         });
 
         it('a player that never answers the write session: nothing was written', async () => {

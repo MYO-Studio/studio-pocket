@@ -187,6 +187,53 @@ export function spFlashXml(session: SpSession): string {
     return lines.join('\n');
 }
 
+/** One line of the tool's own account of why it refused a write: a partition whose place or size on the player is not the scatter's. */
+export interface PmtChange {
+    name: string;
+    /** On the player (its partition table), then in the scatter. Addresses count as linear_start_addr does. */
+    playerStart: number;
+    scatterStart: number;
+    playerSize: number;
+    scatterSize: number;
+}
+
+/** `PMT changed for <FAT>: addr<0x73780000>-->addr<0x73780000>, len<0x15dc00000>-->len<0x0>` (DLOnlyCommand::CheckPMTLayoutChange); null for any other line. */
+export function parsePmtChange(line: string): PmtChange | null {
+    const m = /PMT changed for <([A-Za-z0-9_]+)>: addr<0x([0-9a-f]+)>-->addr<0x([0-9a-f]+)>, len<0x([0-9a-f]+)>-->len<0x([0-9a-f]+)>/i.exec(line);
+    if (!m) return null;
+    const n = (hex: string) => Number.parseInt(hex, 16);
+    return { name: m[1]!, playerStart: n(m[2]!), scatterStart: n(m[3]!), playerSize: n(m[4]!), scatterSize: n(m[5]!) };
+}
+
+/**
+ * The scatter with one partition given the size the player's own table has for it, or null when
+ * that is not a change this engine makes.
+ *
+ * Before a download the tool compares every partition's start and size in the scatter with the
+ * player's table and refuses when any differ. The stock scatter gives FAT (the music storage,
+ * the last partition) the size 0x0, "whatever is left", while a player's table holds its real
+ * size, which depends on the storage chip (seen on a Y2, 2026-12-14: 0x15dc00000). So the one
+ * change made is to write the player's own figure where the scatter says 0x0, for a partition
+ * that is not downloaded, starts exactly where the scatter says, and lies in the user area. That
+ * makes the scatter agree with the player about a partition nothing here writes. Any other
+ * difference (an address, a size the scatter does state, a downloadable partition) is left as
+ * the refusal it is.
+ */
+export function withPlayerPartitionSize(scatter: string, change: PmtChange): string | null {
+    if (change.playerStart !== change.scatterStart || change.scatterSize !== 0) return null;
+    if (!Number.isSafeInteger(change.playerSize) || change.playerSize <= 0 || change.playerSize % 512 !== 0) return null;
+    const mark = '- partition_index:';
+    const blocks = scatter.split(mark);
+    const field = (block: string, name: string) => new RegExp(`^  ${name}: (\\S+)$`, 'm').exec(block)?.[1];
+    const at = blocks.findIndex((block, i) => i > 0 && field(block, 'partition_name') === change.name);
+    if (at < 0 || blocks.filter((block, i) => i > 0 && field(block, 'partition_name') === change.name).length !== 1) return null;
+    const block = blocks[at]!;
+    if (field(block, 'is_download') !== 'false' || field(block, 'file_name') !== 'NONE' || field(block, 'region') !== 'EMMC_USER') return null;
+    if (field(block, 'partition_size') !== '0x0' || Number.parseInt(field(block, 'linear_start_addr') ?? '', 16) !== change.scatterStart) return null;
+    blocks[at] = block.replace(/^  partition_size: 0x0$/m, `  partition_size: 0x${change.playerSize.toString(16)}`);
+    return blocks.join(mark);
+}
+
 const SCATTER_RULE = '#'.repeat(108);
 /** Partitions the stock scatter types as filesystem images; every other user-area partition is NORMAL_ROM. */
 const FS_IMAGE_PARTITIONS = new Set(['ANDROID', 'CACHE', 'USRDATA']);
