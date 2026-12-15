@@ -75,7 +75,8 @@ in Homebrew's and the system's usual folders. On Windows, `scripts/build-e2fspro
 packages Cygwin's e2fsprogs instead (see [../licensing/third-party.md](../licensing/third-party.md)).
 
 Flashing details and the reasons behind them:
-[../development/flashing-macos.md](../development/flashing-macos.md). Recovery:
+[../development/flashing-macos.md](../development/flashing-macos.md); on Windows, through SP Flash
+Tool: [../development/flashing-windows.md](../development/flashing-windows.md). Recovery:
 [../recovery/y2-recovery.md](../recovery/y2-recovery.md). What has been run on a real player:
 [../tested-hardware.md](../tested-hardware.md).
 

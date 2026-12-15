@@ -3,6 +3,8 @@
 // This file is part of Studio Pocket. It is licensed under GPL-3.0-only, or under a
 // commercial licence from Ashworth Digital Ltd (see COPYING.commercial).
 
+import type { SpSession } from './spflash.js';
+
 /**
  * Everything firmware-tools needs from the host, so the same logic runs under Node (CLI,
  * tests) and inside the desktop webview (scoped Tauri commands). No module in this package
@@ -23,6 +25,31 @@ export interface RunResult {
      * rely on the last log line, which on the desktop travels on a different channel from the result.
      */
     probeRefused?: boolean;
+    /**
+     * SP Flash Tool sessions only: what the runner saw the tool say (./spflash.ts, SpFlashEvidence).
+     * The runner reads every line as the tool prints it, so this is the authority on how far a
+     * session got. Absent when the runner saw no output at all: callers then assume the worst
+     * (a player was involved, something may have been written).
+     */
+    spFlash?: {
+        reachedDevice: boolean;
+        wroteData: boolean;
+        downloadSucceeded: boolean;
+        /** The tool said it stopped at a point that comes before any write (no player found, the agent not started, the partition table refused), and no download line had been seen. */
+        stoppedBeforeWrite?: boolean;
+        /** The tool's own log file of this session was found and counted too, so a mark that is absent is absent from the tool's whole account, not just from the pipes. */
+        ownLog?: boolean;
+        /**
+         * The tool's line that names the partition and the figures of a partition table it refused
+         * (./spflash.ts, parsePmtChange), from the pipes or from its own log. It comes with the
+         * result because the engine acts on it and must not depend on the log lines: the tool may
+         * write this line to its own log only, and on the desktop the last lines of a session can
+         * arrive after the result.
+         */
+        tableRefusal?: string;
+    };
+    /** SP Flash Tool sessions only: the caller cancelled the session and the tool was ended. `spFlash` still says how far it had got. */
+    cancelled?: boolean;
     stdout: string;
     stderr: string;
 }
@@ -68,6 +95,37 @@ export interface MtkAvailability {
     ok: boolean;
     detail: string;
     binary?: string;
+}
+
+/**
+ * One SP Flash Tool session (Windows; see ./spflash.ts): the runner writes `xml` to
+ * `<dir>/<id>.xml` and starts the person's own `flash_tool.exe -r -i <that file>` with the
+ * tool's folder as the working directory. Every path inside the XML is absolute. The XML only
+ * ever holds a Download Only by scatter and read-backs (spFlashXml).
+ */
+export interface SpFlashPlan {
+    id: string;
+    /** A folder under the firmware dir. */
+    dir: string;
+    xml: string;
+    /**
+     * What `xml` was written from. A host that does not trust its caller with the tool's
+     * instructions (the desktop's Rust side) checks these fields and writes the XML itself, in a
+     * place its caller cannot reach; `xml` is then only what that host's own text is compared
+     * with in tests.
+     */
+    session: SpSession;
+}
+
+export interface SpFlashAvailability {
+    ok: boolean;
+    detail: string;
+    /** The folder that holds flash_tool.exe. */
+    toolDir?: string;
+    /** The download agent in that folder (MTK_AllInOne_DA.bin): the only one the tool accepts. */
+    daFile?: string;
+    /** Why `ok` is false, for hosts that word it themselves: no folder chosen, the folder lacks a file, or this host cannot run the tool. */
+    reason?: 'not-set' | 'incomplete' | 'unsupported';
 }
 
 export interface FirmwarePlatform {
@@ -123,6 +181,19 @@ export interface FirmwarePlatform {
      * missing before the first read, or the tool starts its plan without confirming the player.
      */
     runMtk(plan: MtkPlan, onLog: (line: string) => void, options?: { expectCid?: string }): Promise<RunResult>;
+    /**
+     * Whether the person's own SP Flash Tool can be run from here, and where it is. Optional: a
+     * host without it (every host before this was added) simply has no SP Flash Tool path.
+     */
+    spFlashAvailable?(): Promise<SpFlashAvailability>;
+    /**
+     * Runs one SP Flash Tool session, streaming every output line to `onLog`. Resolves with code 0
+     * only when the tool printed its completion line ("All command exec done!"); otherwise with
+     * the tool's exit code as a signed number (1 when that was 0), or -1 when it could not be
+     * started. A tool that keeps running after its completion line is ended after a short grace
+     * and still counts as 0. `spFlash` on the result says how far the session got.
+     */
+    runSpFlash?(plan: SpFlashPlan, onLog: (line: string) => void): Promise<RunResult>;
     /** A directory for short-lived files (readbacks, context files). */
     tmpDir(): string;
     /** Unique suffix for temp file names. */

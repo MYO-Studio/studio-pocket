@@ -1,0 +1,8 @@
+{
+  "file": "preloader_eastaeon82_wet_kk.bin",
+  "url": "https://raw.githubusercontent.com/y1-community/updater-ce-neo/7919886e6d8a56fc2d2065d8b8a51db28f7ace33/firmware/rom_y2/preloader_eastaeon82_wet_kk.bin",
+  "sha256": "76db3c87491449c78a35ef24432447e6d71b309db5bc8f53a6b5482029c44b0b",
+  "sizeBytes": 120384,
+  "upstreamCommit": "7919886e6d8a56fc2d2065d8b8a51db28f7ace33",
+  "note": "The Innioasis Y2's preloader, fetched by the user's machine at first use so SP Flash Tool can take the player's memory settings from it; not distributed by this project and never written to a player"
+}
