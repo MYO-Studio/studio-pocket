@@ -65,7 +65,14 @@ successful write the folder is renamed to the id of the player that was written.
 
 ### Windows and SP Flash Tool
 
-Restoring with SP Flash Tool on Windows is not validated or supported by this project.
+A player that was read through SP Flash Tool is restored through it: **Restore a player** in the
+desktop app, or `write --action restore`. It writes the system partition only and leaves the music
+storage and settings alone. One restore has been run this way (2026-12-15,
+[../tested-hardware.md](../tested-hardware.md)). How it works and what it needs:
+[../development/flashing-windows.md](../development/flashing-windows.md).
+
+The kept copy belongs to the tool it was read with: one read through mtkclient is not written
+through SP Flash Tool, or the other way round, because the two count addresses differently.
 
 ## Full stock restore
 
