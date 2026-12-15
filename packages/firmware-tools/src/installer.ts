@@ -1220,6 +1220,14 @@ async function runSpSession(p: FirmwarePlatform, plan: SpFlashPlan, readLengths:
         const progress = parseSpFlashLine(line);
         onLine?.(progress?.phase === 'read' ? { phase: 'read', percent: overall(line) } : progress, line);
     });
+    // The line that names a refused partition table comes with the result (platform.ts,
+    // tableRefusal): the runner may have it from the tool's own log only, or the log line may
+    // still be on its way. It is put with the session's lines unless it is already there.
+    const refusal = result.spFlash?.tableRefusal;
+    if (refusal && parsePmtChange(refusal) && !lines.some((line) => line.includes(refusal))) {
+        lines.push(refusal);
+        onLine?.(null, refusal);
+    }
     return { result, lines, completed: result.code === 0, cancelled: result.cancelled === true };
 }
 

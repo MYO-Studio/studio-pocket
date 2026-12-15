@@ -197,9 +197,17 @@ export interface PmtChange {
     scatterSize: number;
 }
 
-/** `PMT changed for <FAT>: addr<0x73780000>-->addr<0x73780000>, len<0x15dc00000>-->len<0x0>` (DLOnlyCommand::CheckPMTLayoutChange); null for any other line. */
+/** `PMT changed for <FAT>: addr<0x73780000>-->addr<0x73780000>, len<0x15dc00000>-->len<0x0>` (DLOnlyCommand::CheckPMTLayoutChange). */
+const PMT_CHANGE = /PMT changed for <([A-Za-z0-9_]+)>: addr<0x([0-9a-f]+)>-->addr<0x([0-9a-f]+)>, len<0x([0-9a-f]+)>-->len<0x([0-9a-f]+)>/i;
+
+/** The part of a line that names a refused partition and its figures (parsePmtChange), without what the tool prints around it; null for any other line. */
+export function pmtChangeText(line: string): string | null {
+    return PMT_CHANGE.exec(line)?.[0] ?? null;
+}
+
+/** The partition and figures of a refused partition table; null for any other line. */
 export function parsePmtChange(line: string): PmtChange | null {
-    const m = /PMT changed for <([A-Za-z0-9_]+)>: addr<0x([0-9a-f]+)>-->addr<0x([0-9a-f]+)>, len<0x([0-9a-f]+)>-->len<0x([0-9a-f]+)>/i.exec(line);
+    const m = PMT_CHANGE.exec(line);
     if (!m) return null;
     const n = (hex: string) => Number.parseInt(hex, 16);
     return { name: m[1]!, playerStart: n(m[2]!), scatterStart: n(m[3]!), playerSize: n(m[4]!), scatterSize: n(m[5]!) };
@@ -501,14 +509,19 @@ export function noteSpFlashLine(evidence: SpFlashEvidence, raw: string): void {
 
 /** The last error the tool printed, in plain words when it is one this module knows; else its last lines. */
 export function lastSpFlashError(lines: string[]): string {
+    // A refused partition table: which partition and which figures is what a report needs, and
+    // the tool says it on another line than its error. The latest one is added when it is not already there.
+    let refusal: string | null = null;
+    for (let i = lines.length - 1; i >= 0 && !refusal; i--) refusal = pmtChangeText(lines[i]!);
+    const withRefusal = (text: string) => (refusal && !text.includes(refusal) ? `${text} [${refusal}]` : text);
     for (let i = lines.length - 1; i >= 0; i--) {
         const parsed = parseSpFlashLine(lines[i]!);
         if (parsed?.phase === 'error' && parsed.detail) {
             const meaning = explainSpFlashError(parsed.detail);
-            return meaning ? `${meaning} (${parsed.detail})` : parsed.detail;
+            return withRefusal(meaning ? `${meaning} (${parsed.detail})` : parsed.detail);
         }
     }
-    return lines.slice(-3).map(spFlashLineText).filter(Boolean).join(' | ') || 'no output';
+    return withRefusal(lines.slice(-3).map(spFlashLineText).filter(Boolean).join(' | ') || 'no output');
 }
 
 // ---------------------------------------------------------------------------------------------

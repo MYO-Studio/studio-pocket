@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { inflateRaw } from 'node:zlib';
 import type { E2fsToolName, E2fsTools, FirmwareOverrides, FirmwarePlatform, MtkAvailability, MtkPlan, RunResult, SpFlashAvailability, SpFlashPlan } from './platform.js';
-import { noSpFlashEvidence, noteSpFlashLine, SP_COMPLETE_GRACE_MS, SP_FLASH_DA, SP_FLASH_EXE, SP_FLASH_REQUIRED } from './spflash.js';
+import { noSpFlashEvidence, noteSpFlashLine, pmtChangeText, SP_COMPLETE_GRACE_MS, SP_FLASH_DA, SP_FLASH_EXE, SP_FLASH_REQUIRED } from './spflash.js';
 import { ToolError } from './e2fs.js';
 import { DA_FILE_ENV, DA_FILE_UNCHECKED_ENV, PRELOADER_FILE_ENV } from './da.js';
 import { cidTail, confirmedTail, IDENTITY_CONFIRMED, IDENTITY_GATE_LINE, identityGate, MTK_EXIT_UNCONFIRMED, MTK_EXIT_WRONG_PLAYER, parseEmmcCid, PROBE_TIMEOUT_MS, stripAnsi, UNCHECKED_TOOL_LINE, UNCHECKED_TOOL_STARTED_LINE } from './mtk.js';
@@ -443,9 +443,12 @@ export async function runSpFlash(plan: SpFlashPlan, onLog: (line: string) => voi
         let stdout = '';
         let stderr = '';
         let grace: NodeJS.Timeout | null = null;
+        let tableRefusal: string | undefined;
+        const noteRefusal = (line: string) => { tableRefusal ??= pmtChangeText(line) ?? undefined; };
         const emit = (line: string) => {
             sawOutput = true;
             noteSpFlashLine(evidence, line);
+            noteRefusal(line);
             onLog(line);
             if (evidence.completed && !grace) grace = setTimeout(() => killTree(child), options.graceMs ?? SP_COMPLETE_GRACE_MS);
         };
@@ -461,11 +464,11 @@ export async function runSpFlash(plan: SpFlashPlan, onLog: (line: string) => voi
                 const piped = sawOutput;
                 const own = evidence.completed && evidence.downloadSucceeded ? [] : await spFlashOwnLog(started, env);
                 for (const line of own) {
-                    if (piped) noteSpFlashLine(evidence, line);
+                    if (piped) { noteSpFlashLine(evidence, line); noteRefusal(line); }
                     else emit(line);
                 }
                 if (grace) clearTimeout(grace);
-                const seen = sawOutput ? { spFlash: { reachedDevice: evidence.reachedDevice, wroteData: evidence.wroteData, downloadSucceeded: evidence.downloadSucceeded, stoppedBeforeWrite: evidence.stoppedBeforeWrite && !evidence.wroteData, ownLog: own.length > 0 } } : {};
+                const seen = sawOutput ? { spFlash: { reachedDevice: evidence.reachedDevice, wroteData: evidence.wroteData, downloadSucceeded: evidence.downloadSucceeded, stoppedBeforeWrite: evidence.stoppedBeforeWrite && !evidence.wroteData, ownLog: own.length > 0, ...(tableRefusal ? { tableRefusal } : {}) } } : {};
                 if (evidence.completed) return resolve({ code: 0, ...seen, stdout, stderr });
                 // Windows hands the tool's negative codes over as large unsigned numbers; a POSIX stand-in (tests) as 256 minus the number.
                 const exit = code === null ? 1 : process.platform === 'win32' ? code | 0 : code > 127 ? code - 256 : code;

@@ -528,6 +528,33 @@ describe.skipIf(!available)('setting a player up through SP Flash Tool', () => {
             expect(second).toEqual(['check', 'write']);
         });
 
+        it('a real Y2: the line that names the refused partition is only in the tool’s own log, and the write still goes through on the second start', async () => {
+            await prepared(rig);
+            const stock = await deviceSystem(rig);
+            const logs = path.join(dir, 'SP_FT_Logs');
+            // As on the desktop: the pipes carry the tool's error, its own log alone names FAT and the figures.
+            connect(rig, { FAKE_SP_PMT: `FAT:0x${(0x72380000 + OFFSET).toString(16)}:0x15dc00000`, FAKE_SP_LOSSY: '1', FAKE_SP_LOG_DIR: logs, [SPFLASH_LOG_DIR_ENV]: logs });
+            const artifacts = await planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action: 'install' });
+            const announced: string[] = [];
+            const outcome = await executeWrite(nodePlatform, artifacts, undefined, (session) => { announced.push(session); });
+            expect(announced).toEqual(['check', 'write', 'write']);
+            expect(outcome).toMatchObject({ code: 0, written: 'yes', verification: { ok: true } });
+            expect(await deviceSystem(rig)).not.toBe(stock);
+        });
+
+        it('a refusal the engine cannot answer says which partition and which figures', async () => {
+            await prepared(rig);
+            const before = await deviceSystem(rig);
+            // CACHE starts somewhere else on this player: not a change this engine makes.
+            connect(rig, { FAKE_SP_PMT: 'CACHE:0x200000:0x7e00000' });
+            const announced: string[] = [];
+            const outcome = await executeWrite(nodePlatform, await planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action: 'install' }), undefined, (session) => { announced.push(session); });
+            expect(announced).toEqual(['check', 'write']);
+            expect(outcome).toMatchObject({ written: 'no', verification: { ok: false } });
+            expect(outcome.verification.detail).toMatch(/PMT changed for <CACHE>: addr<0x200000>-->addr<0x[0-9a-f]+>, len<0x7e00000>-->len<0x[0-9a-f]+>/);
+            expect(await deviceSystem(rig)).toBe(before);
+        });
+
         it('a player that never answers the write session: nothing was written', async () => {
             await prepared(rig);
             const artifacts = await planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action: 'install', skipPlayerCheck: true });

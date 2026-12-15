@@ -39,6 +39,14 @@ export interface RunResult {
         stoppedBeforeWrite?: boolean;
         /** The tool's own log file of this session was found and counted too, so a mark that is absent is absent from the tool's whole account, not just from the pipes. */
         ownLog?: boolean;
+        /**
+         * The tool's line that names the partition and the figures of a partition table it refused
+         * (./spflash.ts, parsePmtChange), from the pipes or from its own log. It comes with the
+         * result because the engine acts on it and must not depend on the log lines: the tool may
+         * write this line to its own log only, and on the desktop the last lines of a session can
+         * arrive after the result.
+         */
+        tableRefusal?: string;
     };
     /** SP Flash Tool sessions only: the caller cancelled the session and the tool was ended. `spFlash` still says how far it had got. */
     cancelled?: boolean;
