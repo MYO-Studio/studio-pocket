@@ -49,12 +49,11 @@ All passed unless the row says otherwise.
 | 2026-12-01 | Memory card: a 32 GB microSD card (FAT32, master boot record) in the player on stock **3.2.8**, with a release-key-signed build of the memory card player installed by `write --action upgrade` | With the card in, the player shares two drives over USB (its own storage and the card). Settings → About and the diagnostics screen show the card; the player wrote `STUDIOPOCKET/device.json` on the card itself. The desktop app showed the card under the player and a large send placed playlists on the card. Playing from the card and removing the card during playback were not recorded. The same card, before it was reformatted, had a damaged file system and was not shared over USB at all |
 | 2026-12-04 | Player with the track list, the key click only for keys that did something, and All in a chosen order (a release-key-signed build of the 0.13.0 code, installed by `write --action upgrade`), with the desktop app's matching branch | The track list works on the real screen and wheel, with no click at either end of a list; Resume carries on in the right track with the Y2's own audio; the earlier Click sound choice was kept; All followed the order chosen in the desktop, with memory-card playlists mixed in; a newly sent playlist got its date added; a memory-card playlist's track list closed when the card was pulled out |
 | 2026-12-15 | **Windows 10, SP Flash Tool v5.1904**: set-up from a test build of the desktop app, on a Y2 with stock **3.2.0** | Read, check and write went through and the install was reported working. It took several test builds over two days: the tool needed the player's preloader image to read, MediaTek's USB driver had to be installed, and the tool refused the write twice over its partition table (`FAT`, then `BMTPOOL`) with nothing written. See [development/flashing-windows.md](development/flashing-windows.md) |
-| 2026-12-15 | The same computer, player and build: **Restore a player** | Reported successful |
+| 2026-12-15 | The same computer, player and build: **Restore a player** | Reported successful; the files in the player's own storage were still there |
 
 ## Not tested
 
-- **Windows**, beyond the one install and one restore above: whether files in the player's own
-  storage were still there afterwards was not recorded; an upgrade; Windows 11; a computer where
+- **Windows**, beyond the one install and one restore above: an upgrade; Windows 11; a computer where
   the desktop app installs the USB driver itself; the `studio-pocket-firmware` commands; mtkclient on
   Windows; and `studio-pocket-sync` to a drive letter.
 - **Linux**, every part: the commands have only been built and unit-tested there, not run against a
