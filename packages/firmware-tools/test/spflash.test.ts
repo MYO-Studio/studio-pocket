@@ -180,8 +180,22 @@ describe('a player whose table gives a size the scatter leaves open', () => {
 
     it('gives that one partition the player’s size and changes nothing else', () => {
         const fixed = withPlayerPartitionSize(scatter, change)!;
-        expect(fixed.replace('partition_size: 0x15dc00000', 'partition_size: 0x0')).toBe(scatter);
+        expect(fixed.replace('partition_size: 0x15dc00000', 'partition_size: 0x0').replace('linear_start_addr: 0x1d1380000', 'linear_start_addr: 0xffff00a8').replace('physical_start_addr: 0x1cff80000', 'physical_start_addr: 0xffff00a8')).toBe(scatter);
         expect(fixed.match(/is_download: true/g)).toHaveLength(1);
+    });
+
+    it('places the reserved pool after it where it really is, which the tool then leaves out of its comparison', () => {
+        // The tool's line from the same Y2 on 2026-12-15, once FAT had its size: its own length for a pool at a counted address.
+        const pool = parsePmtChange('PMT changed for <BMTPOOL>: addr<0xffff00a8>-->addr<0xffff00a8>, len<0x1500000>-->len<0xd288ff58>')!;
+        const end = pool.scatterStart + pool.scatterSize;
+        expect(end - pool.playerSize).toBe(change.playerStart + change.playerSize);
+        const fixed = withPlayerPartitionSize(scatter, change)!;
+        expect(fixed).toMatch(/partition_name: BMTPOOL\n(?: {2}.*\n)*? {2}linear_start_addr: 0x1d1380000\n {2}physical_start_addr: 0x1cff80000\n {2}partition_size: 0x1500000\n/);
+        expect(0x1d1380000 % 0x10000).toBe(0);
+        // A size that would not put the pool on such an address: FAT is sized, the pool stays.
+        const odd = withPlayerPartitionSize(scatter, { ...change, playerSize: 0x15dc00200 })!;
+        expect(odd).toMatch(/partition_size: 0x15dc00200\n/);
+        expect(odd).toMatch(/linear_start_addr: 0xffff00a8\n {2}physical_start_addr: 0xffff00a8\n/);
     });
 
     it('refuses every other difference', () => {

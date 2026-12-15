@@ -170,6 +170,13 @@ if download:
             if p['partition_name'] == name and (int(p['linear_start_addr'], 16) != int(start, 16) or int(p['partition_size'], 16) != int(size, 16)):
                 say('PMT changed for <%s>: addr<0x%x>-->addr<0x%x>, len<0x%x>-->len<0x%x>' % (name, int(start, 16), int(p['linear_start_addr'], 16), int(size, 16), int(p['partition_size'], 16)), 'APCore::DLOnlyCommand::CheckPMTLayoutChange', 'DLOnlyCommand.cpp', 109)
                 say('Exception: err_code[8502], err_msg[PMT changed for the ROM; it must be downloaded.]', line=186); leave(1)
+            # As the tool does (seen on a Y2): a pool at an address counted from the end gets the length "end of the storage
+            # minus that number", which the player's table never holds; one whose address has its low 16 bits zero is not compared.
+            pool = int(p['linear_start_addr'], 16)
+            if p['partition_name'] == 'BMTPOOL' and pool & 0xFFFF:
+                end = int(start, 16) + int(size, 16) + int(p['partition_size'], 16)
+                say('PMT changed for <BMTPOOL>: addr<0x%x>-->addr<0x%x>, len<0x%x>-->len<0x%x>' % (pool, pool, int(p['partition_size'], 16), end - pool), 'APCore::DLOnlyCommand::CheckPMTLayoutChange', 'DLOnlyCommand.cpp', 109)
+                say('Exception: err_code[8502], err_msg[PMT changed for the ROM; it must be downloaded.]', line=186); leave(1)
     say('executing DADownloadAll...', 'DADownloadAll::exec', 'DADownloadAll.cpp', 51)
     say('Downloading images...', 'BromDownloadArg::cb_download_flash_init', 'BromDownloadArg.cpp', 124)
     with open(device, 'r+b') as dev:

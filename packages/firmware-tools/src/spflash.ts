@@ -226,6 +226,18 @@ export function parsePmtChange(line: string): PmtChange | null {
  * makes the scatter agree with the player about a partition nothing here writes. Any other
  * difference (an address, a size the scatter does state, a downloadable partition) is left as
  * the refusal it is.
+ *
+ * The reserved pool after it (BMTPOOL) is placed in the same step. The scatter gives it an
+ * address counted from the end of the storage (0xffff00a8: 0xa8 blocks of 0x20000 from the end)
+ * and the tool, v5.1904, then takes its length to be the end of the storage minus that literal
+ * number, which no player's table holds. Seen on the same Y2 once FAT had its size (2026-12-15):
+ * `PMT changed for <BMTPOOL>: addr<0xffff00a8>-->addr<0xffff00a8>, len<0x1500000>-->len<0xd288ff58>`,
+ * where 0xffff00a8 + 0xd288ff58 is the end of the storage and FAT's end is 0x1500000 before it.
+ * The tool leaves BMTPOOL out of its comparison when the low 16 bits of its address are zero
+ * (Cmd/DLOnlyCommand.cpp), so the pool is given the address it really has: the end of the
+ * partition before it. That is only done when the pool is the last partition, directly follows
+ * the sized one, is not downloaded, its size is what its counted address says, and the address
+ * it gets has those low bits zero; otherwise the pool is left as it is.
  */
 export function withPlayerPartitionSize(scatter: string, change: PmtChange): string | null {
     if (change.playerStart !== change.scatterStart || change.scatterSize !== 0) return null;
@@ -239,6 +251,21 @@ export function withPlayerPartitionSize(scatter: string, change: PmtChange): str
     if (field(block, 'is_download') !== 'false' || field(block, 'file_name') !== 'NONE' || field(block, 'region') !== 'EMMC_USER') return null;
     if (field(block, 'partition_size') !== '0x0' || Number.parseInt(field(block, 'linear_start_addr') ?? '', 16) !== change.scatterStart) return null;
     blocks[at] = block.replace(/^  partition_size: 0x0$/m, `  partition_size: 0x${change.playerSize.toString(16)}`);
+    const pool = blocks[at + 1];
+    if (pool !== undefined && at + 2 === blocks.length) {
+        const hex = (name: string, of: string) => Number.parseInt(field(of, name) ?? '', 16);
+        const counted = hex('linear_start_addr', pool);
+        const blockSize = Number.parseInt(/^\s*block_size: (\S+)$/m.exec(blocks[0]!)?.[1] ?? '', 16);
+        const linear = change.scatterStart + change.playerSize;
+        const physical = hex('physical_start_addr', block) + change.playerSize;
+        if (/BMTPOOL/.test(field(pool, 'partition_name') ?? '') && field(pool, 'is_download') === 'false' && field(pool, 'file_name') === 'NONE'
+            && isTailAddress(counted) && hex('physical_start_addr', pool) === counted && hex('partition_size', pool) === (counted & 0xffff) * blockSize
+            && Number.isSafeInteger(linear) && Number.isSafeInteger(physical) && linear % 0x10000 === 0 && physical % 0x10000 === 0) {
+            blocks[at + 1] = pool
+                .replace(/^  linear_start_addr: \S+$/m, `  linear_start_addr: 0x${linear.toString(16)}`)
+                .replace(/^  physical_start_addr: \S+$/m, `  physical_start_addr: 0x${physical.toString(16)}`);
+        }
+    }
     return blocks.join(mark);
 }
 

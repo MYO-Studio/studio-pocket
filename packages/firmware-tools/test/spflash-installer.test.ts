@@ -519,7 +519,10 @@ describe.skipIf(!available)('setting a player up through SP Flash Tool', () => {
             const scatter = await readFile(artifacts.spFlash!.scatterFile, 'utf8');
             expect(scatter).toMatch(/partition_name: FAT\n(?: {2}.*\n)*? {2}partition_size: 0x15dc00000\n/);
             expect(scatter.match(/is_download: true/g)).toHaveLength(1);
-            expect(scatter.replace('partition_size: 0x15dc00000', 'partition_size: 0x0')).toBe(androidOnlyScatter(rig.manifest, path.basename(artifacts.imagePath)));
+            // The pool after it is placed where it really is, at FAT's end, which the tool leaves out of its comparison.
+            const fatEnd = 0x72380000 + 0x15dc00000;
+            expect(scatter).toContain(`  linear_start_addr: 0x${(fatEnd + OFFSET).toString(16)}\n  physical_start_addr: 0x${fatEnd.toString(16)}\n  partition_size: 0x1500000\n`);
+            expect(scatter.replace('partition_size: 0x15dc00000', 'partition_size: 0x0').replace(`linear_start_addr: 0x${(fatEnd + OFFSET).toString(16)}`, 'linear_start_addr: 0xffff00a8').replace(`physical_start_addr: 0x${fatEnd.toString(16)}`, 'physical_start_addr: 0xffff00a8')).toBe(androidOnlyScatter(rig.manifest, path.basename(artifacts.imagePath)));
             // The next write on this computer starts with the player's figure: no refused first try.
             const again = await planWrite(nodePlatform, { firmwareDir: rig.firmwareDir, action: 'restore' });
             expect(again.spFlash!.scatterText).toMatch(/partition_size: 0x15dc00000\n/);
