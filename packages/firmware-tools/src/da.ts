@@ -4,6 +4,7 @@
 // commercial licence from Ashworth Digital Ltd (see COPYING.commercial).
 
 import pinJson from './da-pin.json' with { type: 'json' };
+import preloaderPinJson from './preloader-pin.json' with { type: 'json' };
 import { InstallerError } from './errors.js';
 import type { FirmwarePlatform } from './platform.js';
 
@@ -13,8 +14,9 @@ import type { FirmwarePlatform } from './platform.js';
  * the Y2 needs from upstream mtkclient at the commit the bundles are built from, checks it against
  * the SHA-256 committed in ./da-pin.json, keeps it in `<firmware dir>/tools/da/`, and hands it to
  * mtkclient by path (`--loader`). Once it is there no request is made again; the file is re-hashed
- * before every session. No OEM preloader is distributed or fetched: the Y2 is reached in preloader
+ * before every session. For mtkclient no OEM preloader is fetched: the Y2 is reached in preloader
  * mode, whose own preloader has set up DRAM, so mtkclient never looks for one (see PRELOADER_NEEDED).
+ * SP Flash Tool is different and has its own pinned file: see ensurePreloader below.
  */
 export interface DownloadAgentPin {
     file: string;
@@ -31,14 +33,22 @@ export const PRELOADER_FILE_ENV = 'STUDIO_POCKET_PRELOADER_FILE';
 /** Where the fetched agent is kept, under the firmware dir. */
 export const DA_DIR = ['tools', 'da'] as const;
 
-/** The pinned download agent, checked for shape. */
-export function downloadAgentPin(): DownloadAgentPin {
-    const pin = pinJson as DownloadAgentPin;
+function checkedPin(pin: DownloadAgentPin, name: string): DownloadAgentPin {
     if (!/^[0-9a-f]{64}$/.test(pin.sha256) || !/^[0-9a-f]{40}$/.test(pin.upstreamCommit) || !/^[A-Za-z0-9_.-]+$/.test(pin.file)
         || !pin.url.startsWith('https://') || !pin.url.includes(pin.upstreamCommit) || !pin.url.endsWith(`/${pin.file}`) || !Number.isSafeInteger(pin.sizeBytes)) {
-        throw new Error('da-pin.json is malformed');
+        throw new Error(`${name} is malformed`);
     }
     return pin;
+}
+
+/** The pinned download agent, checked for shape. */
+export function downloadAgentPin(): DownloadAgentPin {
+    return checkedPin(pinJson as DownloadAgentPin, 'da-pin.json');
+}
+
+/** The pinned Y2 preloader (SP Flash Tool sessions only), checked for shape. Same fields as the agent's pin. */
+export function preloaderPin(): DownloadAgentPin {
+    return checkedPin(preloaderPinJson as DownloadAgentPin, 'preloader-pin.json');
 }
 
 /**
@@ -147,4 +157,77 @@ export async function preloaderOverride(p: FirmwarePlatform): Promise<string | u
     const st = await p.stat(file);
     if (!st.exists || st.isDir) throw new InstallerError(`${PRELOADER_FILE_ENV} names ${file}, which is not a file.`);
     return file;
+}
+
+/** Where the fetched preloader is kept, under the firmware dir. */
+export const PRELOADER_DIR = ['tools', 'preloader'] as const;
+
+/** The preloader SP Flash Tool needs could not be had; nothing reached the player. */
+export class PreloaderFetchError extends InstallerError {}
+
+export interface EnsurePreloaderOptions {
+    onProgress?: (bytes: number, total: number) => void;
+    /** Tests only: a pin naming a local server. */
+    pin?: DownloadAgentPin;
+}
+
+/**
+ * The player's preloader image, for SP Flash Tool (Windows).
+ *
+ * Why SP Flash Tool needs it when mtkclient does not: before it reads or writes anything, the
+ * tool sets up the player's memory from settings it takes out of the preloader image loaded with
+ * the scatter, and stops with S_DL_GET_DRAM_SETTING_FAIL (5054) when none is loaded. The file is
+ * only ever loaded for those settings. Studio Pocket never writes it to a player: no write
+ * session's scatter marks the preloader for download, and the desktop's runner refuses one that does.
+ *
+ * It is Innioasis firmware, so it is not distributed with Studio Pocket. The user's machine
+ * fetches it from the community's repository at a pinned commit, checks it against the SHA-256 in
+ * ./preloader-pin.json and keeps it in `<firmware dir>/tools/preloader/`:
+ *  1. STUDIO_POCKET_PRELOADER_FILE when set (the person's own file; not hashed);
+ *  2. undefined when the manifest's preloader is not the pinned one (`wantedFile` is the file name
+ *     the player's partition table gives it): another model, for which nothing is pinned;
+ *  3. the kept file when it has the pinned hash (re-hashed every time; no request);
+ *  4. otherwise downloaded to a part file, checked, and renamed into place.
+ * Throws PreloaderFetchError when it cannot be fetched or is not the pinned file.
+ */
+export async function ensurePreloader(p: FirmwarePlatform, firmwareDir: string, wantedFile: string | null, log: (line: string) => void = () => undefined, options: EnsurePreloaderOptions = {}): Promise<string | undefined> {
+    const override = await preloaderOverride(p);
+    if (override) {
+        log(`Using the preloader at ${override} (${PRELOADER_FILE_ENV}) for the player's memory settings`);
+        return override;
+    }
+    const pin = options.pin ?? preloaderPin();
+    if (wantedFile !== pin.file) {
+        log(`no preloader is known for this player (${wantedFile ?? 'its partition table names none'}); SP Flash Tool runs without one`);
+        return undefined;
+    }
+    const dir = p.join(firmwareDir, ...PRELOADER_DIR);
+    const dest = p.join(dir, pin.file);
+    const cannot = (error: unknown) => new PreloaderFetchError(`Could not keep the player's preloader file in ${dir}: ${message(error)}.`);
+    const kept = await p.stat(dest);
+    if (kept.exists && !kept.isDir) {
+        if ((await p.sha256File(dest)) === pin.sha256) return dest;
+        log(`the kept preloader ${dest} does not match the pinned hash; fetching it again`);
+        await p.remove(dest).catch((error: unknown) => { throw cannot(error); });
+    }
+    await p.mkdirp(dir).catch((error: unknown) => { throw cannot(error); });
+    const part = `${dest}.${p.uniqueId()}.part`;
+    log(`Fetching the player's preloader file, which SP Flash Tool needs for the player's memory settings (${pin.url})`);
+    try {
+        try {
+            await p.downloadFile(pin.url, part, options.onProgress);
+        } catch (error) {
+            throw new PreloaderFetchError(`SP Flash Tool needs the player's preloader file to set up its memory, and it could not be downloaded from ${pin.url}: ${message(error)}. Check that this computer is online and try again. Nothing on the player was changed.`);
+        }
+        const got = await p.sha256File(part);
+        if (got !== pin.sha256) {
+            throw new PreloaderFetchError(`The downloaded preloader file has SHA-256 ${got}, not the expected ${pin.sha256}, so it was deleted. Nothing on the player was changed.`);
+        }
+        await p.rename(part, dest).catch((error: unknown) => { throw cannot(error); });
+    } catch (error) {
+        await p.remove(part).catch(() => undefined);
+        throw error;
+    }
+    log(`Fetched the player's preloader file (${pin.upstreamCommit.slice(0, 12)}), sha256 ok`);
+    return dest;
 }

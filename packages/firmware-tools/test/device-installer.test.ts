@@ -199,8 +199,12 @@ describe.skipIf(!available)('device-sourced installer', () => {
         expect(install.expectCid).toBe(CID);
         expect(install.checklist).toContain('The player\'s identity (…2345abcd) is checked before anything is written: the tool refuses a different player before its first read, and the session is also stopped as soon as the player reports a different id.');
         expect(install.checklist).toContain('The first and the last MiB are read back and compared with the image afterwards.');
-        const outcome = await executeWrite(nodePlatform, install);
+        // mtkclient does the identity check, the write and the read-backs in one session.
+        const announced: string[] = [];
+        const outcome = await executeWrite(nodePlatform, install, undefined, (session) => { announced.push(session); });
+        expect(announced).toEqual(['write']);
         expect(outcome.code).toBe(0);
+        expect(outcome.wroteData).toBeUndefined();
         expect(outcome.verification).toMatchObject({ ok: true, head: 'match', tail: 'match' });
         expect(outcome.mtkLog.some((l) => /^Wrote /.test(l))).toBe(true);
         // The device now carries the patched image, byte for byte.

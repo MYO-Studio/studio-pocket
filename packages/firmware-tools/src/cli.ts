@@ -9,7 +9,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
-import { identifyImage, loadManifest, mtkAvailable, nodePlatform, patchSystemImage, prepareStock, sha256File, verifyPatchedImage } from './node.js';
+import { findSpFlash, identifyImage, loadManifest, mtkAvailable, nodePlatform, patchSystemImage, prepareStock, sha256File, SPFLASH_DIR_ENV, verifyPatchedImage } from './node.js';
 import { executeWrite, InstallerError, loadDeviceReadReport, planWrite, prepareInstallFromDevice, prepareUpgradeFromDevice, readDeviceSystem, recordInstall, restoreAvailableFor, UncheckedToolError, UnconfirmedPlayerError, UpToDateError, WrongPlayerError } from './installer.js';
 import { currentUnit, LEGACY_UNIT, listUnits, readUnit } from './units.js';
 import type { UnitInfo } from './units.js';
@@ -28,19 +28,29 @@ const usage = `usage:
   studio-pocket-firmware mtk-check [--firmware-dir <dir>]                 where mtkclient is (STUDIO_POCKET_MTK_BIN, the repo venv, or PATH); with
                                                                 --firmware-dir, also fetch and check MediaTek's download agent into <dir>/tools/da/
                                                                 (read-device and write do that on first use; STUDIO_POCKET_DA_FILE overrides it)
+  studio-pocket-firmware spflash-check                                    Windows: whether your own SP Flash Tool v5.1904 can be used. Set
+                                                                ${SPFLASH_DIR_ENV} to the folder that holds flash_tool.exe; the tool
+                                                                is not part of Studio Pocket (docs/development/flashing-windows.md)
   studio-pocket-firmware units --firmware-dir <dir>                       list the players read so far (one folder each under units/)
-  studio-pocket-firmware read-device --firmware-dir <dir> [--manifests <json,…>]
+  studio-pocket-firmware read-device --firmware-dir <dir> [--manifests <json,…>] [--tool mtkclient|spflash]
                                                                 read-only: read the player's system partition over mtkclient (restart the
                                                                 player with the cable in when it waits), measure the layout, keep the
                                                                 image as the restore copy, identify the build. Read-only.
+                                                                --tool spflash reads through SP Flash Tool instead; the player is then
+                                                                filed by its software (unit sp-…) and written through the same tool.
   studio-pocket-firmware prepare-device --firmware-dir <dir> --apk <apk> [--apk-version <v>] [--unit <id>] [--allow-new-signer]
                                                                 patch the kept copy with the player APK and verify it
   studio-pocket-firmware prepare-upgrade --firmware-dir <dir> --apk <apk> [--apk-version <v>] [--unit <id>] [--allow-new-signer]
                                                                 after read-device found Studio Pocket installed: replace its APK and verify
-  studio-pocket-firmware write --firmware-dir <dir> --action install|restore|upgrade [--unit <id>] [--verify full] [--yes]
+  studio-pocket-firmware write --firmware-dir <dir> --action install|restore|upgrade [--unit <id>] [--verify full] [--yes] [--skip-player-check]
                                                                 write the prepared image (or the kept original) back and verify
                                                                 the first and last MiB (--verify full: the whole image). Refuses a player
                                                                 other than the unit's. Asks you to type WRITE unless --yes.
+                                                                A unit read through SP Flash Tool is written through it: a short session
+                                                                that checks the player's software first, then the write (two restarts of
+                                                                the player; keep the same player connected, the write is not tied to it).
+                                                                --skip-player-check leaves that check out (SP Flash Tool units only; for a
+                                                                player an unfinished write left too damaged to be recognised).
   read-device names the player itself (unit <id>); the other commands take --unit <id>, default: the player read last.
 
   studio-pocket-firmware inspect <image>                                  identify an image (ext4 / sparse) and print its superblock
@@ -91,7 +101,7 @@ const need = (flags: Record<string, string>, name: string): string => {
 };
 
 const log = (line: string) => console.log(line);
-const defaultManifests = ['y2-stock-3.2.1.json', 'y2-stock-3.2.0-fm.json', 'y2-stock-3.2.4.json', 'y2-stock-3.2.8.json'].map((n) => new URL(`./manifests/${n}`, import.meta.url).pathname);
+const defaultManifests = ['y2-stock-3.2.1.json', 'y2-stock-3.2.0-fm.json', 'y2-stock-3.2.4.json', 'y2-stock-3.2.8.json'].map((n) => fileURLToPath(new URL(`./manifests/${n}`, import.meta.url)));
 
 function mtkEcho(progress: ReturnType<typeof parseMtkLine>, line: string): void {
     if (progress?.phase === 'read' || progress?.phase === 'write') {
@@ -125,6 +135,12 @@ async function main(argv: string[]): Promise<number> {
             if (preloader) console.log(`preloader (${PRELOADER_FILE_ENV}): ${preloader}`);
             return 0;
         }
+        case 'spflash-check': {
+            const found = await findSpFlash();
+            console.log(found.ok ? `SP Flash Tool: ${found.toolDir}\ndownload agent: ${found.daFile}` : `SP Flash Tool unavailable: ${found.detail}`);
+            if (found.ok && process.platform !== 'win32') console.log('note: flash_tool.exe is a Windows program; it will not start on this computer');
+            return found.ok ? 0 : 1;
+        }
         case 'units': {
             const firmwareDir = path.resolve(need(flags, 'firmware-dir'));
             const lines = formatUnits(await listUnits(nodePlatform, firmwareDir), await currentUnit(nodePlatform, firmwareDir));
@@ -136,7 +152,10 @@ async function main(argv: string[]): Promise<number> {
             const firmwareDir = path.resolve(need(flags, 'firmware-dir'));
             const files = flags.manifests ? flags.manifests.split(',').map((f) => path.resolve(f)) : defaultManifests;
             const manifests = await Promise.all(files.map(loadManifest));
-            const report = await readDeviceSystem(nodePlatform, { firmwareDir, manifests }, {
+            const tool = flags.tool ?? 'mtkclient';
+            if (tool !== 'mtkclient' && tool !== 'spflash') throw new Error('--tool must be mtkclient or spflash');
+            if (tool === 'spflash') console.log('Reading through SP Flash Tool. When it says it is waiting, restart the player with the cable connected. The screen stays dark afterwards until the player is restarted again.');
+            const report = await readDeviceSystem(nodePlatform, { firmwareDir, manifests, backend: tool }, {
                 log, stage: (s) => console.log(`\n== ${s}`), progress: (label, bytes, total) => process.stdout.write(`\r${label}: ${total ? Math.round((bytes / total) * 100) : bytes}%   `), mtk: mtkEcho,
             });
             console.log(`\nunit ${report.unitId} (${(await readUnit(nodePlatform, firmwareDir, report.unitId))?.firstSeen === report.readAt ? 'created' : 'updated'})`);
@@ -177,14 +196,17 @@ async function main(argv: string[]): Promise<number> {
             if (action !== 'install' && action !== 'restore' && action !== 'upgrade') throw new Error('--action must be install, restore or upgrade');
             const verify = flags.verify ?? 'edges';
             if (verify !== 'edges' && verify !== 'full') throw new Error('--verify must be edges or full');
-            const artifacts = await planWrite(nodePlatform, { firmwareDir, action, verify, ...(flags.unit ? { unitId: flags.unit } : {}) }, log);
+            const artifacts = await planWrite(nodePlatform, { firmwareDir, action, verify, ...(flags.unit ? { unitId: flags.unit } : {}), ...(flags['skip-player-check'] === 'true' ? { skipPlayerCheck: true } : {}) }, log);
+            const toolName = artifacts.backend === 'spflash' ? 'SP Flash Tool' : 'mtkclient';
             console.log(`\nTHIS WRITES THE SYSTEM PARTITION OF THE CONNECTED PLAYER (${action}).`);
             artifacts.checklist.forEach((c, i) => console.log(`  ${i + 1}. ${c}`));
             if (flags.yes !== 'true' && !(await confirmWrite())) { console.log('aborted, nothing written'); return 1; }
-            console.log('When mtkclient says it is waiting, restart the player with the cable connected. Do NOT unplug during the write.');
+            console.log(artifacts.spFlash?.check
+                ? 'Each time SP Flash Tool says it is waiting (once for the check, once for the write), restart the player with the cable connected. Do NOT unplug during the write.'
+                : `When ${toolName} says it is waiting, restart the player with the cable connected. Do NOT unplug during the write.`);
             try {
                 const outcome = await executeWrite(nodePlatform, artifacts, mtkEcho);
-                console.log(`\nmtkclient exit ${outcome.code}; head ${outcome.verification.head}, tail ${outcome.verification.tail}, whole image ${outcome.verification.full}`);
+                console.log(`\n${toolName} exit ${outcome.code}; head ${outcome.verification.head}, tail ${outcome.verification.tail}, whole image ${outcome.verification.full}`);
                 if (outcome.verification.ok) console.log(artifacts.verify === 'full' ? 'WRITE VERIFIED (whole image)' : 'WRITE VERIFIED (first and last MiB)');
                 else console.log(`WRITE NOT VERIFIED: ${outcome.verification.detail}`);
                 if (typeof outcome.adoption === 'object') console.log(`warning: the player's folder could not be renamed after the write: ${outcome.adoption.error}`);

@@ -6,5 +6,5 @@
     "resolveJsonModule": true,
     "types": ["node"]
   },
-  "include": ["src", "src/manifests/*.json", "src/da-pin.json"]
+  "include": ["src", "src/manifests/*.json", "src/da-pin.json", "src/preloader-pin.json"]
 }

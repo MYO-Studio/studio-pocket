@@ -35,7 +35,9 @@ a project for people comfortable with a terminal.
 
 ## What you need
 
-- A computer running macOS or Linux. (Every hardware run so far was from macOS.)
+- A computer running macOS or Linux. (Almost every hardware run so far was from macOS.) Windows
+  works through a different tool and has had one install and one restore:
+  [docs/development/flashing-windows.md](docs/development/flashing-windows.md).
 - Node 22 and pnpm.
 - To build the player: the Android SDK and a JDK. Android Studio provides both.
 - To build e2fsprogs: a C toolchain. On macOS, the Xcode command line tools

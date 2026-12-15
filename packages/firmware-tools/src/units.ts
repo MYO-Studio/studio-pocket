@@ -9,9 +9,14 @@ import {
 } from './installer.js';
 import { LAYOUT_FILE } from './layout.js';
 import type { FirmwarePlatform } from './platform.js';
+import { isContentUnit, type ContentAnchor, type FlashBackend } from './spflash.js';
 
 /**
- * One folder per player under the firmware dir, keyed by the eMMC CID (32 lowercase hex):
+ * One folder per player under the firmware dir, keyed by the eMMC CID (32 lowercase hex), or,
+ * for a player read through SP Flash Tool (which does not report that id), by `sp-` and 32 hex
+ * digits made from what its software is (./spflash.ts, contentUnitId). Such a folder names a
+ * build, not a player: players with the same factory software share it, and originals/ keeps the
+ * original of each one that differs from the one in stock/.
  *
  *   units/<unitId>/unit.json   who the player is (the only place the full CID is stored)
  *   units/<unitId>/device/     reports, layout, write plans and read-backs
@@ -38,9 +43,16 @@ export interface UnitInfo {
     firstSeen: string;
     lastSeen: string;
     installed: boolean;
+    /** The tool the player was read through; absent in units from before SP Flash Tool support (mtkclient). */
+    backend?: FlashBackend;
+    /** SP Flash Tool units only: the bytes that name the player's software, checked on the player before every write. */
+    anchor?: ContentAnchor;
 }
 
 export const isCid = (s: string): boolean => /^[0-9a-f]{32}$/.test(s);
+
+/** Anything that may name a folder under units/: an eMMC CID, an SP Flash Tool content id, or "legacy". */
+export const isUnitId = (s: string): boolean => isCid(s) || isContentUnit(s) || s === LEGACY_UNIT;
 
 export function unitDir(p: FirmwarePlatform, firmwareDir: string, unitId: string): string {
     return p.join(firmwareDir, UNITS_DIR, unitId);
@@ -105,11 +117,11 @@ export async function setCurrentUnit(p: FirmwarePlatform, firmwareDir: string, u
     await p.writeText(p.join(firmwareDir, CURRENT_UNIT_FILE), unitId + '\n');
 }
 
-/** The given unit, else the current one; throws when neither exists. Ids become paths, so only a CID or "legacy" passes. */
+/** The given unit, else the current one; throws when neither exists. Ids become paths, so only a CID, a content id or "legacy" passes. */
 export async function resolveUnit(p: FirmwarePlatform, firmwareDir: string, unitId?: string): Promise<string> {
     const id = unitId ?? (await currentUnit(p, firmwareDir));
     if (!id) throw new InstallerError('no player has been read on this computer yet');
-    if (!isCid(id) && id !== LEGACY_UNIT) throw new InstallerError(`${id} is not a player id`);
+    if (!isUnitId(id)) throw new InstallerError(`${id} is not a player id`);
     return id;
 }
 

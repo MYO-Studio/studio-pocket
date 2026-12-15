@@ -12,7 +12,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { inflateRaw } from 'node:zlib';
-import type { E2fsToolName, E2fsTools, FirmwareOverrides, FirmwarePlatform, MtkAvailability, MtkPlan, RunResult } from './platform.js';
+import type { E2fsToolName, E2fsTools, FirmwareOverrides, FirmwarePlatform, MtkAvailability, MtkPlan, RunResult, SpFlashAvailability, SpFlashPlan } from './platform.js';
+import { noSpFlashEvidence, noteSpFlashLine, pmtChangeText, SP_COMPLETE_GRACE_MS, SP_FLASH_DA, SP_FLASH_EXE, SP_FLASH_REQUIRED } from './spflash.js';
 import { ToolError } from './e2fs.js';
 import { DA_FILE_ENV, DA_FILE_UNCHECKED_ENV, PRELOADER_FILE_ENV } from './da.js';
 import { cidTail, confirmedTail, IDENTITY_CONFIRMED, IDENTITY_GATE_LINE, identityGate, MTK_EXIT_UNCONFIRMED, MTK_EXIT_WRONG_PLAYER, parseEmmcCid, PROBE_TIMEOUT_MS, stripAnsi, UNCHECKED_TOOL_LINE, UNCHECKED_TOOL_STARTED_LINE } from './mtk.js';
@@ -72,16 +73,22 @@ export const EXTRA_TOOL_DIRS = [
     '/usr/sbin',
 ];
 
-/** Searches `firstDirs`, then PATH, then `extraDirs`, for an executable `name`. */
-export async function findTool(name: string, extraDirs: string[] = EXTRA_TOOL_DIRS, firstDirs: string[] = []): Promise<string | null> {
+/** The file names an executable `name` can have: on Windows `name.exe` first (the bundled e2fsprogs are .exe files), then the bare name. */
+export const toolFileNames = (name: string, platform: NodeJS.Platform = process.platform): string[] =>
+    platform === 'win32' && !/\.(exe|cmd|bat)$/i.test(name) ? [`${name}.exe`, name] : [name];
+
+/** Searches `firstDirs`, then PATH, then `extraDirs`, for an executable `name` (`name.exe` on Windows). */
+export async function findTool(name: string, extraDirs: string[] = EXTRA_TOOL_DIRS, firstDirs: string[] = [], platform: NodeJS.Platform = process.platform): Promise<string | null> {
     const dirs = [...firstDirs, ...(process.env.PATH ?? '').split(path.delimiter).filter(Boolean), ...extraDirs];
     for (const dir of dirs) {
-        const candidate = path.join(dir, name);
-        try {
-            await access(candidate, constants.X_OK);
-            return candidate;
-        } catch {
-            // keep looking
+        for (const file of toolFileNames(name, platform)) {
+            const candidate = path.join(dir, file);
+            try {
+                await access(candidate, constants.X_OK);
+                return candidate;
+            } catch {
+                // keep looking
+            }
         }
     }
     return null;
@@ -120,7 +127,7 @@ export function sha256Bytes(data: Uint8Array | string): string {
 export async function findMtk(): Promise<string | null> {
     const env = process.env.STUDIO_POCKET_MTK_BIN;
     if (env) return env;
-    const venv = new URL('../../../firmware/tools/mtkclient-venv/bin/mtk', import.meta.url).pathname;
+    const venv = fileURLToPath(new URL('../../../firmware/tools/mtkclient-venv/bin/mtk', import.meta.url));
     try {
         await access(venv, constants.X_OK);
         return venv;
@@ -353,6 +360,124 @@ export async function runMtk(plan: MtkPlan, onLog: (line: string) => void, optio
     });
 }
 
+/** The folder that holds the person's own SP Flash Tool (flash_tool.exe, v5.1904). The command line has no other way to find it. */
+export const SPFLASH_DIR_ENV = 'STUDIO_POCKET_SPFLASH_DIR';
+/** Where the tool keeps its own logs, when not %PROGRAMDATA%\\SP_FT_Logs (tests). */
+export const SPFLASH_LOG_DIR_ENV = 'STUDIO_POCKET_SPFLASH_LOG_DIR';
+
+/**
+ * The person's SP Flash Tool: the folder named by STUDIO_POCKET_SPFLASH_DIR, usable when it holds
+ * the program, its download agent and its schema file. Nothing is searched for: SP Flash Tool is
+ * not part of Studio Pocket and is not looked up on the computer.
+ */
+export async function findSpFlash(env: NodeJS.ProcessEnv = process.env): Promise<SpFlashAvailability> {
+    const dir = env[SPFLASH_DIR_ENV];
+    if (!dir) return { ok: false, reason: 'not-set', detail: `SP Flash Tool folder not set: set ${SPFLASH_DIR_ENV} to the folder that holds ${SP_FLASH_EXE} (v5.1904)` };
+    const toolDir = path.resolve(dir);
+    const missing: string[] = [];
+    for (const name of SP_FLASH_REQUIRED) {
+        const info = await stat(path.join(toolDir, name)).catch(() => null);
+        if (!info?.isFile()) missing.push(name);
+    }
+    if (missing.length) return { ok: false, reason: 'incomplete', detail: `${toolDir} is not a usable SP Flash Tool v5 folder: ${missing.join(', ')} missing`, toolDir };
+    return { ok: true, detail: toolDir, toolDir, daFile: path.join(toolDir, SP_FLASH_DA) };
+}
+
+/** Ends the tool and anything it started. On Windows it keeps a child for the device search, which a plain kill leaves behind. */
+function killTree(child: import('node:child_process').ChildProcess): void {
+    if (process.platform === 'win32' && child.pid !== undefined) {
+        execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], () => { child.kill('SIGKILL'); });
+    } else {
+        child.kill('SIGKILL');
+    }
+}
+
+/**
+ * The tool's own log of the session that started at `since`: the newest SP_FT_Dump_* folder under
+ * its log folder that was touched since then. It is the tool's whole account of the session:
+ * the runner counts it as evidence after every session that did not finish, and passes its lines
+ * on when the console output did not reach the pipes at all. Empty when there is none.
+ */
+export async function spFlashOwnLog(since: number, env: NodeJS.ProcessEnv = process.env): Promise<string[]> {
+    const root = env[SPFLASH_LOG_DIR_ENV] ?? (process.platform === 'win32' ? path.join(env.PROGRAMDATA ?? 'C:\\ProgramData', 'SP_FT_Logs') : null);
+    if (!root) return [];
+    let newest: { file: string; mtime: number } | null = null;
+    for (const entry of await readdir(root, { withFileTypes: true }).catch(() => [])) {
+        if (!entry.isDirectory()) continue;
+        const file = path.join(root, entry.name, 'QT_FLASH_TOOL.log');
+        const info = await stat(file).catch(() => null);
+        if (info?.isFile() && info.mtimeMs >= since - 5000 && (!newest || info.mtimeMs > newest.mtime)) newest = { file, mtime: info.mtimeMs };
+    }
+    if (!newest) return [];
+    const text = await readFile(newest.file, 'utf8').catch(() => '');
+    return text.split(/[\r\n]+/).map((line) => line.trim()).filter(Boolean);
+}
+
+/**
+ * Runs one SP Flash Tool session: writes the plan's XML to <dir>/<id>.xml and starts
+ * `flash_tool.exe -r -i <that file>` in the tool's folder. `-r` is what makes the tool write to
+ * the pipes: without it a tool started from a terminal reopens the console and prints there.
+ *
+ * The tool's completion line decides the result, not its exit code (which is non-zero after some
+ * good sessions): code 0 only when that line was seen. A tool that is still running
+ * `graceMs` after the line is ended, child processes included, and still counts as 0.
+ * Other endings give the tool's exit code as a signed number, 1 when that was 0 or the tool was
+ * killed, and -1 when it could not be started.
+ */
+export async function runSpFlash(plan: SpFlashPlan, onLog: (line: string) => void, options: { graceMs?: number; env?: NodeJS.ProcessEnv } = {}): Promise<RunResult> {
+    const env = options.env ?? process.env;
+    const found = await findSpFlash(env);
+    if (!found.ok || !found.toolDir) {
+        onLog(`error: ${found.detail}`);
+        return { code: -1, stdout: '', stderr: found.detail };
+    }
+    await mkdir(plan.dir, { recursive: true });
+    const planFile = path.join(plan.dir, `${plan.id}.xml`);
+    await writeFile(planFile, plan.xml, 'utf8');
+    const toolDir = found.toolDir;
+    const started = Date.now();
+    return new Promise((resolve) => {
+        const child = spawn(path.join(toolDir, SP_FLASH_EXE), ['-r', '-i', planFile], { cwd: toolDir, env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+        const evidence = noSpFlashEvidence();
+        let sawOutput = false;
+        let stdout = '';
+        let stderr = '';
+        let grace: NodeJS.Timeout | null = null;
+        let tableRefusal: string | undefined;
+        const noteRefusal = (line: string) => { tableRefusal ??= pmtChangeText(line) ?? undefined; };
+        const emit = (line: string) => {
+            sawOutput = true;
+            noteSpFlashLine(evidence, line);
+            noteRefusal(line);
+            onLog(line);
+            if (evidence.completed && !grace) grace = setTimeout(() => killTree(child), options.graceMs ?? SP_COMPLETE_GRACE_MS);
+        };
+        pumpLines(child.stdout!, (s) => { stdout += s; }, emit);
+        pumpLines(child.stderr!, (s) => { stderr += s; }, emit);
+        child.on('error', (error) => { onLog(`error: ${error.message}`); resolve({ code: -1, stdout, stderr: stderr + error.message }); });
+        child.on('close', (code) => {
+            if (grace) clearTimeout(grace);
+            void (async () => {
+                // The tool's own log is its whole account of the session. Nothing on the pipes: it is
+                // the only account, so its lines are passed on. Otherwise it is only counted, because
+                // pipes that carried some lines may still have lost the ones that say a write began.
+                const piped = sawOutput;
+                const own = evidence.completed && evidence.downloadSucceeded ? [] : await spFlashOwnLog(started, env);
+                for (const line of own) {
+                    if (piped) { noteSpFlashLine(evidence, line); noteRefusal(line); }
+                    else emit(line);
+                }
+                if (grace) clearTimeout(grace);
+                const seen = sawOutput ? { spFlash: { reachedDevice: evidence.reachedDevice, wroteData: evidence.wroteData, downloadSucceeded: evidence.downloadSucceeded, stoppedBeforeWrite: evidence.stoppedBeforeWrite && !evidence.wroteData, ownLog: own.length > 0, ...(tableRefusal ? { tableRefusal } : {}) } } : {};
+                if (evidence.completed) return resolve({ code: 0, ...seen, stdout, stderr });
+                // Windows hands the tool's negative codes over as large unsigned numbers; a POSIX stand-in (tests) as 256 minus the number.
+                const exit = code === null ? 1 : process.platform === 'win32' ? code | 0 : code > 127 ? code - 256 : code;
+                resolve({ code: exit === 0 ? 1 : exit, ...seen, stdout, stderr });
+            })();
+        });
+    });
+}
+
 let counter = 0;
 const inflateRawAsync = promisify(inflateRaw);
 
@@ -453,6 +578,8 @@ export const nodePlatform: FirmwarePlatform = {
     overrides: async () => envOverrides(),
     mtkAvailable,
     runMtk,
+    spFlashAvailable: () => findSpFlash(),
+    runSpFlash: (plan, onLog) => runSpFlash(plan, onLog),
     tmpDir: () => os.tmpdir(),
     uniqueId: () => `${process.pid}-${Date.now()}-${counter++}`,
 };
